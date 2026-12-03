@@ -21,6 +21,17 @@ tonic-prost = "0.14"
 prost = "0.14"
 tracing = "0.1"
 
+# Allocation-histogram instrumentation for measurement builds; never a
+# default, never linked into production binaries.
+otel-sqlite-test-support = { workspace = true, optional = true }
+
+[features]
+# Opt-in per binary, e.g. build the server with:
+#   cargo build --release -p otel-sqlite \
+#     --features otel-sqlite-ingress/alloc-instrument
+# See crates/test-support/src/alloc_instrument.rs and docs/adr/0003.
+alloc-instrument = ["dep:otel-sqlite-test-support"]
+
 [build-dependencies]
 tonic-prost-build = "0.14"
 protoc-bin-vendored = "3.2"

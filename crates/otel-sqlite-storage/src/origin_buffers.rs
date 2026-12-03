@@ -319,7 +319,6 @@ mod tests {
                 complete: false
             }]
         );
-        // 3 records of "a" plus the untouched 3 of "b" remain.
         assert_eq!(buffers.buffered(), 6);
 
         let submissions = buffers.flush_all();
@@ -356,9 +355,6 @@ mod tests {
 
     #[test]
     fn merged_tickets_are_all_claimed_not_just_the_maximum() {
-        // Regression guard for the watermark-stall bug: chunks with tickets
-        // 1 and 3 merge into one batch, which must claim BOTH — settling only
-        // 3 would strand ticket 1 on the commit watermark forever.
         fn origin(schema: &str) -> BatchOrigin {
             BatchOrigin {
                 resource: None,

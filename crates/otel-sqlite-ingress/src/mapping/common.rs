@@ -137,9 +137,6 @@ fn attribute_value_with_depth(
                 .collect::<Result<Vec<_>, IngressError>>()
                 .map(AttributeValue::Kvlist)
         }
-        // `string_value_strindex` references the Profiling dictionary string
-        // table; for non-Profiling signals the proto says to process the value
-        // as if absent, so it maps to null and counts as an explicit loss.
         Some(AnyValueKind::StringValueStrindex(_)) => {
             ::metrics::counter!(
                 "otlp_mapping_loss_total",

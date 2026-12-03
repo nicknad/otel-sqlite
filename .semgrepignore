@@ -2,3 +2,7 @@
 target/
 results/
 .idea/
+
+# Rule fixtures intentionally contain the patterns the rules block. They are
+# exercised by `semgrep test` (see semgrep-tests/README.md), not by the gate.
+semgrep-tests/

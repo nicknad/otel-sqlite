@@ -441,7 +441,6 @@ pub fn restore_into(
     }
     fs::create_dir_all(dest_dir)?;
 
-    // Decrypt on demand into a temporary sibling, cleaned up on every path.
     let (plain, _guard) = if let Some(key_path) = key_path {
         let temp = dest_dir.join(format!("{}.decrypting", crate::config::DEFAULT_DB_FILENAME));
         let guard = TempGuard(Some(temp.clone()));

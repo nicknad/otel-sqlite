@@ -94,6 +94,8 @@ const MAPPINGS: &[Mapping] = &[
         Int
     ),
     mapping!("SHUTDOWN_TIMEOUT", "shutdown_timeout", Any),
+    mapping!("ADMISSION_POLICY", "admission_policy", Str),
+    mapping!("ADMIT_MAX_WAIT", "admit_max_wait", Any),
     mapping!("SQLITE_PATH", "sqlite_path", Str),
     mapping!("COMMAND_QUEUE_CAPACITY", "command_queue_capacity", Int),
     mapping!(
@@ -173,7 +175,14 @@ const MAPPINGS: &[Mapping] = &[
 /// Reserved exact variable suffixes: `OTEL_SQLITE_`-prefixed variables that
 /// other components own. They never reach the overlay and are not reported as
 /// ignored.
-const RESERVED_EXACT: &[&str] = &["CFG_PATH", "HEALTHCHECK_ENDPOINT", "BIN", "CRASH_BIN"];
+const RESERVED_EXACT: &[&str] = &[
+    "CFG_PATH",
+    "HEALTHCHECK_ENDPOINT",
+    "BIN",
+    "CRASH_BIN",
+    "DUMP_METADATA",
+    "DIAG_DUMP",
+];
 
 /// Reserved variable suffix prefixes (fault-injection, e2e and bench knobs).
 const RESERVED_PREFIXES: &[&str] = &["FAULT_", "E2E_", "BENCH_"];

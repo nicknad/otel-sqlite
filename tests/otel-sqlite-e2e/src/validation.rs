@@ -9,7 +9,9 @@
 //! ```text
 //! generated  = accepted + rejected + ambiguous
 //! persisted  must equal the set of accepted sequences exactly
-//! rejected   = definitively not enqueued (server INVALID_ARGUMENT / UNAVAILABLE)
+//! rejected   = definitively not enqueued (server INVALID_ARGUMENT /
+//!              UNAVAILABLE, including a whole shed-exhausted retry
+//!              chain: nothing was enqueued on any attempt)
 //! ambiguous  = fate unknown at client side (timeout, transport failure);
 //!              tolerated as present-or-absent without failing the run
 //! ```

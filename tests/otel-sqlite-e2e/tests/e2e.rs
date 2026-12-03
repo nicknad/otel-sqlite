@@ -56,6 +56,9 @@ async fn baseline_scenario_persists_every_record() {
         warmup_secs: 1,
         request_timeout: Duration::from_secs(10),
         drain_timeout: Duration::from_secs(30),
+        grpc_timeout: None,
+        retry: otel_sqlite_e2e::client::RetryPolicy::NoRetry,
+        tolerate_transport_failures: false,
         telemetry,
         server: Some(server.clone()),
     };

@@ -1,3 +1,5 @@
+#![allow(clippy::print_stderr)]
+
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -6,6 +8,7 @@ use tokio::sync::Semaphore;
 use tonic::{Request, Response, Status};
 
 use crate::IngestSender;
+use crate::admission::{self, AdmissionPolicy};
 use crate::config::{IngressConfig, MAPPING_TIMEOUT};
 use crate::enqueue::{EnqueueOutcome, enqueue, ensure_chunks_fit};
 use crate::mapping::budget::{MappingBudget, MappingError};
@@ -34,6 +37,8 @@ pub struct LogsIngress {
     /// closure rather than this request future; a timed-out export therefore
     /// frees its stream slot while its mapping job stays counted.
     mapping_budget: MappingBudget,
+    /// Shared queue-wait estimator for the admission-shed policies.
+    estimator: std::sync::Arc<admission::WaitEstimator>,
 }
 
 #[derive(Debug, Clone)]
@@ -64,6 +69,7 @@ impl LogsIngress {
             ack,
             stream_limit,
             mapping_budget,
+            estimator: std::sync::Arc::new(admission::WaitEstimator::default()),
         }
     }
 }
@@ -99,6 +105,32 @@ impl LogsService for LogsIngress {
         let started = Instant::now();
         ::metrics::counter!("otlp_requests_total", "signal" => "logs").increment(1);
 
+        if metadata_capture_enabled() {
+            let metadata = request.metadata();
+            let grpc_timeout = metadata
+                .get("grpc-timeout")
+                .map(|value| value.to_str().unwrap_or("<binary>").to_owned());
+            let keys: Vec<&str> = metadata
+                .iter()
+                .map(|entry| match entry {
+                    tonic::metadata::KeyAndValueRef::Ascii(key, _) => key.as_str(),
+                    tonic::metadata::KeyAndValueRef::Binary(key, _) => key.as_str(),
+                })
+                .collect();
+            eprintln!(
+                "{{\"capture\":\"metadata\",\"grpc_timeout\":{grpc_timeout:?},\"keys\":{keys:?}}}"
+            );
+        }
+
+        let grpc_timeout = request
+            .metadata()
+            .get("grpc-timeout")
+            .and_then(|value| value.to_str().ok())
+            .and_then(admission::parse_grpc_timeout);
+        if let Some(status) = self.admission_check(grpc_timeout) {
+            return Err(status);
+        }
+
         let response = self.handle(request.into_inner()).await;
 
         ::metrics::histogram!("otlp_request_duration", "signal" => "logs")
@@ -116,14 +148,55 @@ impl LogsService for LogsIngress {
     }
 }
 
+/// Whether per-request metadata capture lines are enabled. Read once;
+/// diagnostic runs only.
+fn metadata_capture_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var("OTEL_SQLITE_DUMP_METADATA").is_ok())
+}
+
 impl LogsIngress {
+    /// Rejects the request whole when the active policy's budget cannot
+    /// fit the estimated queue wait. Fails open: no measurement, no
+    /// shed; a deadline policy without a `grpc-timeout` header behaves
+    /// like `None`.
+    fn admission_check(&self, grpc_timeout: Option<std::time::Duration>) -> Option<Status> {
+        let policy = self.config.admission_policy;
+        if policy == AdmissionPolicy::None {
+            return None;
+        }
+        let budget = match policy {
+            AdmissionPolicy::Occupancy => Some(self.config.admit_max_wait),
+            AdmissionPolicy::Deadline => grpc_timeout,
+            AdmissionPolicy::None => None,
+        }?;
+        self.estimator.note_arrival(
+            otel_sqlite_core::time::monotonic_millis(),
+            self.commit.watermark().committed_through,
+        );
+        let outstanding = self.commit.outstanding_tickets();
+        let est = self.estimator.estimated_wait(outstanding)?;
+        ::metrics::histogram!("otlp_admission_estimated_wait", "signal" => "logs")
+            .record(est.as_secs_f64());
+        if est <= budget {
+            admission::diag_decision(policy, outstanding, est, budget, true);
+            return None;
+        }
+        ::metrics::counter!(
+            "otlp_admission_shed_total",
+            "signal" => "logs",
+            "policy" => policy.as_str()
+        )
+        .increment(1);
+        admission::diag_decision(policy, outstanding, est, budget, false);
+        Some(admission::shed_status(outstanding, est, budget))
+    }
+
     pub(crate) async fn handle(
         &self,
         request: ExportLogsServiceRequest,
     ) -> Result<ExportLogsServiceResponse, Status> {
         let resource_logs = request.resource_logs;
-        // An empty export has nothing to map, admit, or acknowledge. Return
-        // before taking a stream permit or scheduling blocking work.
         if resource_logs.is_empty() {
             return Ok(ExportLogsServiceResponse::default());
         }
@@ -150,6 +223,10 @@ impl LogsIngress {
             .mapping_budget
             .run(move || {
                 let _span = tracing::info_span!("map").entered();
+                #[cfg(feature = "alloc-instrument")]
+                let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
+                    otel_sqlite_test_support::alloc_instrument::Phase::Map,
+                );
                 let shape = validate_request(&resource_logs, &limits)?;
                 ::metrics::counter!("otlp_records_received_total", "signal" => "logs")
                     .increment(shape.records as u64);
@@ -165,9 +242,6 @@ impl LogsIngress {
             .await
             .map_err(|error| match error {
                 MappingError::Timeout => {
-                    // The abandoned job keeps its mapping permit until it
-                    // finishes, but the future and stream slot are released so
-                    // the exporter can retry.
                     ::metrics::counter!("otlp_mapping_timeout_total", "signal" => "logs")
                         .increment(1);
                     Status::unavailable("log mapping timed out")
@@ -193,6 +267,10 @@ impl LogsIngress {
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _span = tracing::info_span!("enqueue").entered();
+                #[cfg(feature = "alloc-instrument")]
+                let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
+                    otel_sqlite_test_support::alloc_instrument::Phase::Enqueue,
+                );
                 enqueue(&queue, &ledger, work)
             })
             .await
@@ -231,9 +309,6 @@ async fn finish_commit(
     let Some(ticket) = outcome.last_ticket() else {
         return finish_nothing_accepted(&outcome);
     };
-    // Wait for the contiguous watermark, not just this ticket's own outcome:
-    // a later ticket can fail while an earlier split chunk is still buffered,
-    // and reporting early would reject records that are about to commit.
     let watermark = ledger.wait_watermark(ticket).await;
 
     let mut committed = 0u64;
@@ -274,9 +349,6 @@ async fn finish_commit(
         ));
     }
 
-    // No accepted record committed. The watermark only stops before the
-    // request's last ticket when the ledger closed, so this is the shutdown
-    // case.
     let message = if watermark.closed {
         "storage pipeline shut down before commit"
     } else {
@@ -387,7 +459,6 @@ mod tests {
             "durable ack must wait for the writer's commit"
         );
 
-        // Simulate the writer committing the request's ticket.
         ledger.complete(1);
 
         let _response = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
@@ -462,7 +533,6 @@ mod tests {
         .await
         .expect("enqueue mode returns immediately")
         .expect("export succeeds");
-        // Nothing was committed, yet the ack already went out.
         assert_eq!(ledger.watermark().committed_through, 0);
     }
 
@@ -500,8 +570,6 @@ mod tests {
             resource_logs: vec![group("A"), group("B")],
         };
 
-        // Even in durable mode the request must return promptly as UNAVAILABLE:
-        // nothing was accepted, so there is no commit to wait for.
         let status =
             tokio::time::timeout(std::time::Duration::from_secs(2), ingress.handle(request))
                 .await
@@ -600,8 +668,6 @@ mod tests {
         let (queue, receiver) = channel(4);
         let ingress = LogsIngress::new(queue, config, Arc::clone(&ledger));
 
-        // A wrong-length trace id carries no trace association: it must be
-        // zeroed and counted, never reject the request (OTLP SHOULD).
         let request = ExportLogsServiceRequest {
             resource_logs: vec![ResourceLogs {
                 scope_logs: vec![ScopeLogs {

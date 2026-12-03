@@ -2,6 +2,7 @@
 // exact literals; production code must not.
 #![cfg_attr(test, allow(clippy::unwrap_used, clippy::float_cmp))]
 
+pub mod admission;
 pub mod auth;
 pub mod config;
 mod enqueue;
@@ -19,7 +20,9 @@ use crossbeam_channel::Sender;
 use otel_sqlite_core::saturating_deadline;
 use otel_sqlite_core::storage::IngestMessage;
 
+pub use admission::{AdmissionPolicy, WaitEstimator};
 pub use auth::{AuthError, BearerInterceptor, TokenFileVault};
+pub use config::DEFAULT_ADMIT_MAX_WAIT;
 pub use config::{
     AuthConfig, DEFAULT_LISTEN_ADDRESS, DEFAULT_MAPPING_CONCURRENCY,
     DEFAULT_MAX_ATTRIBUTE_KEY_BYTES, DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
@@ -36,6 +39,17 @@ pub use grpc::{
     IngressLogsService, logs_service, serve, serve_with_shutdown, validate_tls_material,
 };
 pub use logs::LogsIngress;
+
+/// Counting global allocator for instrumented measurement builds.
+///
+/// Only compiled with the non-default `alloc-instrument` feature, so
+/// production binaries link the platform allocator untouched. Declared here
+/// rather than in the server binary so every binary that wires the production
+/// ingress — including benchmark images — gets the same instrumentation.
+#[cfg(feature = "alloc-instrument")]
+#[global_allocator]
+static INSTRUMENTED_ALLOCATOR: otel_sqlite_test_support::alloc_instrument::CountingAllocator =
+    otel_sqlite_test_support::alloc_instrument::CountingAllocator;
 
 /// Sender half of the bounded channel feeding the storage insert batcher.
 ///
@@ -312,7 +326,6 @@ mod tests {
         assert!(matches!(sender.reserve(2), Err(QueueFull)));
         assert!(sender.reserve(1).is_ok());
 
-        // A rejected reservation issued nothing and sent nothing.
         assert_eq!(sender.len(), 0);
         assert!(receiver.is_empty());
     }
@@ -322,8 +335,6 @@ mod tests {
         let (sender, receiver) = channel(2);
         let guard = sender.reserve(2).expect("both chunks fit");
 
-        // A control message cannot consume one of the reserved slots: it must
-        // wait on the admission gate instead of sneaking into the queue.
         let flusher = std::thread::spawn({
             let sender = sender.clone();
             move || sender.send(IngestMessage::Flush)
@@ -338,8 +349,6 @@ mod tests {
         guard.try_send(chunk_message(1)).unwrap();
         drop(guard);
 
-        // Both reserved chunks are in the queue; draining one lets the Flush
-        // through, but it must never have displaced a chunk.
         let first = receiver.recv().unwrap();
         assert!(matches!(first, IngestMessage::Logs(_)));
         flusher.join().unwrap().unwrap();

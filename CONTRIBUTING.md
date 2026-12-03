@@ -12,6 +12,7 @@ cargo test --workspace
 cargo deny check                         # advisories, licenses, bans, sources
 cargo audit                              # RustSec (needs cargo-audit >= 0.22.2 for CVSS 4.0)
 semgrep scan --config .semgrep.yml       # zero blocking findings
+cargo run --quiet --manifest-path tools/comment-lint/Cargo.toml -- --check
 ```
 
 Pre-commit (lefthook, `lefthook.yml`): `cargo fmt --check` + `semgrep --error`
@@ -26,6 +27,13 @@ Lint policy: root `Cargo.toml` `[workspace.lints]`, inherited per crate.
 allows. `deny.toml`: vuln/yanked fail, permissive license allow-list.
 Suppress semgrep inline only with `// nosemgrep: <rule-id>` + reason
 (`.semgrepignore` excludes generated/artifacts).
+
+Comment policy (`docs/adr/0006-comment-free-source.md`): the ingress and
+storage crates carry no implementation comments. Rationale belongs in
+`docs/adr/`; the code points at it from doc comments. `comment-lint` enforces a
+monotonic baseline (`tools/comment-lint/baseline.tsv`): a governed file cannot
+gain a comment, and an allowance can only go down. Use the `/delete-comment`
+skill to burn down the remaining allowance.
 
 Toolchain: rustup/Cargo, lefthook, `uv`-installed semgrep, cargo-deny,
 cargo-audit ≥0.22.2, Docker Compose (container + constrained perf tests).

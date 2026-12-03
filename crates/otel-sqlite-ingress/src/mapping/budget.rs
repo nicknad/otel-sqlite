@@ -62,9 +62,6 @@ impl MappingBudget {
             .map_err(|_| MappingError::Timeout)?
             .map_err(|_| MappingError::Closed)?;
         let handle = tokio::task::spawn_blocking(move || {
-            // The permit travels with the job, not with the caller's future:
-            // a timed-out caller must not release capacity for work that is
-            // still running or still queued.
             let _permit = permit;
             job()
         });
@@ -198,7 +195,6 @@ mod tests {
                 .recv_timeout(Duration::from_secs(2))
                 .expect("abandoned job finished");
         });
-        // The next run waits for the abandoned closure to drop its permit.
         budget.run(|| ()).await.expect("permit released");
         assert_eq!(budget.available_permits(), 1);
     }

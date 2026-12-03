@@ -82,7 +82,6 @@ pub(crate) fn enqueue(
     ledger: &CommitLedger,
     work: Vec<LogChunk>,
 ) -> Result<EnqueueOutcome, IngressError> {
-    // Nothing to admit: skip the admission gate and the per-chunk walk.
     if work.is_empty() {
         return Ok(EnqueueOutcome::default());
     }
@@ -95,10 +94,6 @@ pub(crate) fn enqueue(
         ..EnqueueOutcome::default()
     };
 
-    // Reserve room for the whole request up front. Failing here rejects the
-    // request wholesale: no tickets were issued, nothing was enqueued, and the
-    // watermark is untouched, so the handler can return UNAVAILABLE without
-    // any durable wait.
     let Ok(guard) = queue.reserve(work.len()) else {
         outcome.rejected = total_records;
         ::metrics::counter!("ingress_queue_full_total", "signal" => "logs").increment(1);

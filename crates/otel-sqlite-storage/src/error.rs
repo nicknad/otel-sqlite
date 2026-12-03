@@ -37,10 +37,7 @@ pub(crate) fn classify_sqlite(error: &rusqlite::Error) -> FailureClass {
             Code::ConstraintViolation => FailureClass::Poison,
             _ => FailureClass::Fatal,
         },
-        // Data-driven binding failures are row-local: salvage can drop just
-        // the offending record.
         rusqlite::Error::ToSqlConversionFailure(_) => FailureClass::Poison,
-        // Everything else is a defect in our own statement/usage — halt.
         _ => FailureClass::Fatal,
     }
 }
@@ -149,14 +146,11 @@ mod tests {
 
     #[test]
     fn row_local_binding_failures_are_poison_but_our_bugs_are_fatal() {
-        // Data-driven conversion failures affect a single row -> poison.
         let conversion = StorageError::Sqlite(rusqlite::Error::ToSqlConversionFailure(Box::new(
             std::io::Error::new(std::io::ErrorKind::InvalidData, "bad value"),
         )));
         assert_eq!(conversion.class(), FailureClass::Poison);
 
-        // Parameter-count mismatches are OUR statement bugs: fail loud
-        // instead of silently dropping user data.
         let our_bug = StorageError::Sqlite(rusqlite::Error::InvalidParameterCount(1, 2));
         assert_eq!(our_bug.class(), FailureClass::Fatal);
     }

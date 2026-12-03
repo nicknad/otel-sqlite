@@ -180,6 +180,9 @@ pub async fn run_load(
         offered_records_per_second: params.offered_records_per_second,
         duration: params.duration,
         request_timeout: params.request_timeout,
+        grpc_timeout: None,
+        retry: crate::client::RetryPolicy::NoRetry,
+        jitter_seed: 0,
         transport_failures: TransportFailurePolicy::Tolerate,
         sampling: None,
     })

@@ -1,7 +1,7 @@
 mod auth;
 mod dump;
 mod durability;
-mod duration;
+pub(crate) mod duration;
 mod env;
 mod file;
 mod maintenance;
@@ -209,6 +209,8 @@ impl Config {
             "max_scope_metadata_expansion_bytes": self.ingress.max_scope_metadata_expansion_bytes,
             "max_db_bytes": self.storage.max_db_bytes,
             "shutdown_timeout_ms": self.ingress.shutdown_timeout.as_millis(),
+            "admission_policy": self.ingress.admission_policy.as_str(),
+            "admit_max_wait_ms": self.ingress.admit_max_wait.as_millis(),
             "durability_mode": self.ingress.durability_mode.as_str(),
             "sqlite_synchronous": self.storage.synchronous.as_str(),
             "metrics_address": self.metrics_address,

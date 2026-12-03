@@ -117,7 +117,6 @@ mod tests {
             halt_rx,
         );
 
-        // Serve the real health protocol on an ephemeral port.
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -137,21 +136,17 @@ mod tests {
                 .expect("connect"),
         );
 
-        // Starts NOT_SERVING and stays there while the pipeline is down.
         assert_eq!(check(&mut client, "").await, ServingStatus::NotServing);
 
-        // Healthy pipeline -> SERVING within one poll interval.
         flag.store(true, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(check(&mut client, "").await, ServingStatus::Serving);
 
-        // Per-service names track too.
         assert_eq!(
             check(&mut client, LOGS_SERVICE_NAME).await,
             ServingStatus::Serving
         );
 
-        // Pipeline dies -> NOT_SERVING within one poll interval.
         flag.store(false, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(check(&mut client, "").await, ServingStatus::NotServing);

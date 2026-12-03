@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::client::RetryPolicy;
 use crate::metrics::TelemetryHandle;
 use crate::server::EmbeddedServer;
 
@@ -20,6 +21,15 @@ pub struct RunContext {
     pub warmup_secs: u64,
     pub request_timeout: Duration,
     pub drain_timeout: Duration,
+    /// When set, sent as the `grpc-timeout` header on every attempt.
+    pub grpc_timeout: Option<Duration>,
+    /// Retry behaviour for retryable server verdicts.
+    pub retry: RetryPolicy,
+    /// Disable the worker abort on consecutive transport-classified
+    /// outcomes. Intentional-overload runs set this: with a client
+    /// budget armed, deadline-exceeded storms are expected behaviour,
+    /// not a dead endpoint.
+    pub tolerate_transport_failures: bool,
     pub telemetry: TelemetryHandle,
     /// Present only in embedded mode; enables explicit Flush commands.
     pub server: Option<Arc<EmbeddedServer>>,

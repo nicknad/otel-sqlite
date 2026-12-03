@@ -176,8 +176,6 @@ pub(crate) fn run(
             dropped_records = stats.dropped_records.load(Ordering::Relaxed),
             "command queue closed while the insert batcher still held records"
         );
-        // The writer is gone: records held here were dropped, so no pending
-        // ticket can ever be completed. Fail every durable-ack waiter now.
         ledger.close();
         DropGuard::dismiss(close_ledger);
     }
@@ -207,7 +205,6 @@ fn submit(commands: &Sender<WriteCommand>, command: WriteCommand, stats: &Batche
     match outcome {
         Ok(()) => true,
         Err(SendError(command)) => {
-            // The writer is gone; there is nowhere to persist these records.
             stats
                 .dropped_records
                 .fetch_add(command.record_count() as u64, Ordering::Relaxed);
@@ -316,9 +313,6 @@ mod tests {
         let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
         let (input, handle, stats, _ledger) = spawn_driver(config(1000, 60_000), commands_tx);
 
-        // Same-origin chunks accumulate across arrivals: 700 + 600 emit a
-        // full batch of 1000 and leave 300 buffered; 900 more complete the
-        // remainder into a second full batch, leaving 200 for shutdown.
         input.send(chunk("a", 700)).unwrap();
         input.send(chunk("a", 600)).unwrap();
         input.send(chunk("a", 900)).unwrap();
@@ -338,8 +332,6 @@ mod tests {
 
         input.send(chunk("a", 700)).unwrap();
         input.send(chunk("a", 600)).unwrap();
-        // The barrier must hand over the 300-record partial before anything
-        // ingested after it is persisted.
         input.send(IngestMessage::Flush).unwrap();
         input.send(chunk("a", 900)).unwrap();
         drop(input);
@@ -494,9 +486,6 @@ mod tests {
         let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
         let (input, handle, _, _ledger) = spawn_driver(config(1000, 60_000), commands_tx);
 
-        // Both chunks share one origin and fit one partial batch; the emitted
-        // batch must claim every folded ticket — settling only the maximum
-        // would strand ticket 3 on the commit watermark.
         input.send(chunk_with_seq("a", 4, 3)).unwrap();
         input.send(chunk_with_seq("a", 4, 9)).unwrap();
         input.send(chunk_with_seq("b", 2, 5)).unwrap();
@@ -589,8 +578,6 @@ mod tests {
             "backpressure must persist while the writer does not drain: {accepted} chunks accepted, but a stalled pipeline can only hold {stalled_capacity}"
         );
 
-        // Draining the writer side unblocks the chain; everything accepted is
-        // submitted exactly once and nothing is dropped.
         drop(input);
         let mut sizes = Vec::new();
         while let Ok(command) = commands_rx.recv_timeout(Duration::from_secs(2)) {
@@ -681,7 +668,7 @@ mod tests {
         ready_rx
             .recv_timeout(Duration::from_secs(5))
             .expect("batcher publishes readiness");
-        drop(commands_rx); // the writer is gone
+        drop(commands_rx);
 
         // 5 records with capacity 2: two full batches are submitted (and
         // fail), while one record never reaches a submission. That abandoned
@@ -758,8 +745,6 @@ mod tests {
         let (commands_tx, commands_rx) = crossbeam_channel::unbounded();
         let (input, handle, _, _ledger) = spawn_driver(config(4, 60_000), commands_tx);
 
-        // Three consecutive chunks of 5/7/3 records with contiguous sequence
-        // numbers; capacity is 4 so every chunk splits and combines.
         let mut next_seq = 0i64;
         for count in [5usize, 7, 3] {
             input

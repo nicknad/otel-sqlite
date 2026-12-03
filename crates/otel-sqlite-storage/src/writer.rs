@@ -127,8 +127,6 @@ fn run_inner(
 
     let (mut conn, mut search) = match bootstrap(&config) {
         Ok(ready) => {
-            // Every startup failure path is behind us: the schema is current,
-            // the WAL is folded, and the database files are owner-only.
             let _ = ready_tx.send(Ok(()));
             ready
         }
@@ -263,6 +261,13 @@ fn execute_next(
 ) -> Result<u64, StorageError> {
     match command {
         WriteCommand::InsertLogs(batch) => {
+            // Allocation-phase attribution for the whole in-transaction span:
+            // group collection, row prep, bind/step/commit. Dead code unless
+            // the non-default `alloc-instrument` feature is enabled.
+            #[cfg(feature = "alloc-instrument")]
+            let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
+                otel_sqlite_test_support::alloc_instrument::Phase::WriterTxn,
+            );
             let linger = LingerWindow::armed(config.group_commit_linger);
             let (group, boundary) = collect_group(batch, group_budget, linger, |mode| match mode {
                 PullMode::Drain => match receiver.try_recv() {
@@ -287,8 +292,6 @@ fn execute_next(
                 .fetch_add(group.len() as u64, Ordering::Relaxed);
             stats.observe_queue_depth(receiver.len() + usize::from(pending.is_some()));
 
-            // Quota probes, transactions and statement work all belong only to
-            // groups that actually carry rows.
             if group.records() > 0
                 && let Some(quota) = config.max_db_bytes
             {
@@ -397,9 +400,6 @@ fn run_maintenance(
         }
         MaintenanceOperation::Vacuum => maintenance::vacuum(conn)?,
         MaintenanceOperation::RebuildFts => {
-            // The command restarts a resumable background rebuild; it never
-            // runs the whole scan synchronously and never re-enables a
-            // disabled index.
             if !search.restart(conn)? {
                 return Ok(());
             }

@@ -52,8 +52,13 @@ LABEL org.opencontainers.image.title="otel-sqlite" \
       org.opencontainers.image.source="https://github.com/nicknad/otel-sqlite" \
       org.opencontainers.image.licenses="MIT"
 
+# Upgrade the base layer, not just ca-certificates' dependencies: the
+# bookworm-slim tag ships stale libpam/libzstd/zlib packages whose
+# bookworm-security fixes are otherwise never installed, and the trivy gate
+# (publish + weekly scan) blocks on them.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
+    && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

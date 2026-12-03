@@ -11,6 +11,7 @@ mod maintenance;
 mod migration;
 mod origin_buffers;
 pub(crate) mod permissions;
+pub mod query;
 mod search;
 mod sqlite;
 mod stats;
@@ -42,6 +43,9 @@ pub use error::StorageError;
 pub use migration::migrate_up_to;
 pub use migration::{SchemaStatus, inspect_schema, latest_schema_version, version_too_new_message};
 pub use permissions::{restrict_permissions, warn_if_world_readable};
+pub use query::{
+    AttributeFilter, DEFAULT_LIMIT, LogQuery, LogReader, LogRow, MAX_LIMIT, ReadError, SortOrder,
+};
 pub use search::{FtsMode, SearchIndexStatus, SearchStatus, inspect_search_index};
 pub use stats::{BatcherStats, StorageHealth, StorageStatsSnapshot};
 // The health sample returned by `StorageHealth::sample` is core vocabulary so

@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
-use otel_sqlite_ingress::expand_bind_address;
+use otel_sqlite_ingress::{AdmissionPolicy, expand_bind_address};
 use serde::Deserialize;
 
 use super::Config;
@@ -33,6 +33,8 @@ pub(crate) struct FileConfig {
     max_body_bytes: Option<usize>,
     max_scope_metadata_expansion_bytes: Option<usize>,
     shutdown_timeout: Option<RawDuration>,
+    admission_policy: Option<String>,
+    admit_max_wait: Option<RawDuration>,
     tls: Option<TlsSection>,
     auth: Option<AuthSection>,
     // Keys owned by the storage crate's config.
@@ -93,6 +95,19 @@ impl FileConfig {
             &mut config.ingress.shutdown_timeout,
             self.shutdown_timeout,
             "shutdown_timeout",
+        )?;
+        if let Some(value) = self.admission_policy {
+            config.ingress.admission_policy =
+                AdmissionPolicy::parse(&value).with_context(|| {
+                    format!(
+                        "invalid admission_policy `{value}`: expected `none`, `occupancy` or `deadline`"
+                    )
+                })?;
+        }
+        apply_required_duration(
+            &mut config.ingress.admit_max_wait,
+            self.admit_max_wait,
+            "admit_max_wait",
         )?;
         if let Some(section) = self.tls {
             config.ingress.tls = Some(section.apply_to()?);

@@ -401,6 +401,13 @@ impl Pipeline {
     ///
     /// Callers must give this the same deadline they give the subsequent
     /// drain poll so one overall budget covers the whole drain phase.
+    /// Handles for the admission-diagnostic sampler (ADR 0005): a
+    /// producer clone (queue depth) and the commit ledger (watermark,
+    /// ticket-age evidence). Cheap clones taken before serving.
+    pub fn admission_diag_handles(&self) -> (IngestSender, Arc<CommitLedger>) {
+        (self.ingest.clone(), Arc::clone(&self.ledger))
+    }
+
     pub fn flush(&self, budget: Duration) -> Result<(), FlushRefused> {
         let started = Instant::now();
 

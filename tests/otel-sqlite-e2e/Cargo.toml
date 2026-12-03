@@ -28,6 +28,14 @@ path = "src/bin/stack_verify.rs"
 name = "otel-sqlite-stack-crash"
 path = "src/bin/stack_crash.rs"
 
+# Allocation/timing probe for the tonic decode and mapping boundaries; part of
+# the alloc-instrument measurement kit (tools/alloc-investigation.sh). With
+# the alloc-instrument feature it counts allocations per phase; without it the
+# same binary is the uninstrumented timing reference.
+[[bin]]
+name = "otel-sqlite-alloc-probe"
+path = "src/bin/alloc_probe.rs"
+
 [dependencies]
 anyhow = { workspace = true }
 clap = { workspace = true }
@@ -47,8 +55,17 @@ serde_json = { workspace = true }
 tokio = { workspace = true, features = ["net"] }
 toml = { workspace = true }
 tonic = "0.14"
+# The decode probe measures prost::Message::decode on the exact request bytes
+# the generator renders (the call tonic's codec makes per request body).
+prost = "0.14"
 tracing = "0.1"
 tracing-subscriber = { workspace = true }
+
+# The probe's instrumented build reuses ingress's counting global allocator
+# (the feature forwards), so exactly one #[global_allocator] ever exists in a
+# binary; the probe binary itself exists in every build.
+[features]
+alloc-instrument = ["otel-sqlite-ingress/alloc-instrument"]
 
 [dev-dependencies]
 tempfile = "3"

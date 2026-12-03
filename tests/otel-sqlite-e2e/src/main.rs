@@ -23,6 +23,7 @@ use anyhow::{Context as AnyhowContext, Result, bail};
 use clap::Parser;
 use serde::Serialize;
 
+#[allow(clippy::struct_excessive_bools)]
 #[derive(Parser, Debug)]
 #[command(
     name = "otel-sqlite-e2e",
@@ -68,6 +69,25 @@ struct Args {
     /// Per-request gRPC timeout in milliseconds.
     #[arg(long, default_value_t = 30_000)]
     request_timeout_ms: u64,
+
+    /// Send this budget as the `grpc-timeout` header on every attempt
+    /// (0 = send nothing, today's behaviour).
+    #[arg(long, default_value_t = 0)]
+    grpc_timeout_ms: u64,
+
+    /// Total attempts per logical request for retryable `UNAVAILABLE`
+    /// responses, OTLP-style exponential backoff with jitter
+    /// (0 or 1 = today's no-retry behaviour).
+    #[arg(long, default_value_t = 0)]
+    retries: u32,
+
+    /// First backoff after a retryable rejection, milliseconds.
+    #[arg(long, default_value_t = 500)]
+    retry_initial_backoff_ms: u64,
+
+    /// Upper bound for retry backoff, milliseconds.
+    #[arg(long, default_value_t = 8_000)]
+    retry_max_backoff_ms: u64,
 
     /// Approximate log body payload size in bytes.
     #[arg(long, default_value_t = 120)]
@@ -120,6 +140,12 @@ struct Args {
     /// Proceed even when running a non-release build.
     #[arg(long, default_value_t = false)]
     allow_dev: bool,
+
+    /// Keep sending after consecutive transport-classified failures.
+    /// Intentional-overload runs set this: deadline-exceeded storms from
+    /// an armed client budget are expected, not a dead endpoint.
+    #[arg(long, default_value_t = false)]
+    tolerate_transport_failures: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -210,6 +236,10 @@ struct ConfigurationSummary {
     seed: u64,
     warmup_secs: u64,
     request_timeout_ms: u64,
+    grpc_timeout_ms: u64,
+    retries: u32,
+    retry_initial_backoff_ms: u64,
+    retry_max_backoff_ms: u64,
     body_size_bytes: usize,
     attributes_per_record: usize,
     resources: usize,
@@ -411,6 +441,21 @@ async fn main() -> Result<()> {
         resource_count: args.resources,
         warmup_secs: args.warmup_secs,
         request_timeout: Duration::from_millis(args.request_timeout_ms),
+        grpc_timeout: if args.grpc_timeout_ms > 0 {
+            Some(Duration::from_millis(args.grpc_timeout_ms))
+        } else {
+            None
+        },
+        retry: if args.retries > 1 {
+            otel_sqlite_e2e::client::RetryPolicy::Otlp {
+                max_attempts: args.retries,
+                initial_backoff: Duration::from_millis(args.retry_initial_backoff_ms),
+                max_backoff: Duration::from_millis(args.retry_max_backoff_ms),
+            }
+        } else {
+            otel_sqlite_e2e::client::RetryPolicy::NoRetry
+        },
+        tolerate_transport_failures: args.tolerate_transport_failures,
         drain_timeout: Duration::from_secs(args.drain_timeout_secs),
         telemetry,
         server: embedded_server.clone(),
@@ -463,6 +508,10 @@ async fn main() -> Result<()> {
             seed: args.seed,
             warmup_secs: args.warmup_secs,
             request_timeout_ms: args.request_timeout_ms,
+            grpc_timeout_ms: args.grpc_timeout_ms,
+            retries: args.retries,
+            retry_initial_backoff_ms: args.retry_initial_backoff_ms,
+            retry_max_backoff_ms: args.retry_max_backoff_ms,
             body_size_bytes: args.body_size,
             attributes_per_record: args.attributes,
             resources: args.resources,

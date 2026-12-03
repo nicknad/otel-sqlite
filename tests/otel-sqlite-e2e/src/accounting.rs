@@ -4,6 +4,14 @@
 //! requests. Keeping them in one value makes their agreement explicit: the
 //! ledger is only trusted after its ranges reproduce the atomic counters and
 //! the derived expected-row set.
+//!
+//! Retry identity: `records_generated` counts unique records (a retried
+//! request re-sends the same sequences and is never double-counted),
+//! while `attempts_total` counts wire attempts. A shed-exhausted retry
+//! chain lands in `records_rejected` (separated by
+//! `records_shed_exhausted`), so the identity below needs no relaxation:
+//! `generated = accepted + rejected + ambiguous` with
+//! `rejected = rejected_permanent + shed_exhausted`.
 
 use anyhow::bail;
 

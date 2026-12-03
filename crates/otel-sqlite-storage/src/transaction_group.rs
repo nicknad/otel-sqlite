@@ -594,7 +594,6 @@ mod tests {
                     PullMode::Await(_) => "await",
                 });
                 match phases.len() {
-                    // Drain passes: the queue is dry both times.
                     1 | 3 => Pull::Empty,
                     2 => Pull::Insert(batch(2)),
                     _ => {
@@ -624,7 +623,6 @@ mod tests {
                 PullMode::Await(remaining) => {
                     windows.push(remaining);
                     if windows.len() == 1 {
-                        // Time passes before the straggler arrives.
                         std::thread::sleep(Duration::from_millis(80));
                         Pull::Insert(batch(2))
                     } else {

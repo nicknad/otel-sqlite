@@ -5,6 +5,7 @@ use std::time::Duration;
 use otel_sqlite_core::storage::DurabilityMode;
 use thiserror::Error;
 
+use crate::admission::AdmissionPolicy;
 use crate::error::IngressError;
 
 /// Server-side TLS material. `client_ca` present ⇒ mandatory mTLS: only
@@ -53,6 +54,9 @@ pub const DEFAULT_MAPPING_CONCURRENCY: usize = 2 * DEFAULT_MAX_CONCURRENT_STREAM
 /// memory it can retain.
 pub const MAX_MAPPING_CONCURRENCY: usize = 512;
 pub const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default budget for the occupancy admission policy (A1): reject whole
+/// when the estimated queue wait exceeds two seconds.
+pub const DEFAULT_ADMIT_MAX_WAIT: Duration = Duration::from_secs(2);
 /// Upper bound on how long one export handler waits for its proto→model
 /// mapping task (M5). A wedged or hostile mapping job must fail its RPC
 /// instead of holding a stream slot (and a process-wide concurrency permit)
@@ -139,6 +143,12 @@ pub struct IngressConfig {
     pub durability_mode: DurabilityMode,
     pub tls: Option<TlsConfig>,
     pub auth: Option<AuthConfig>,
+    /// Which admission-shed policy the logs handler enforces (see
+    /// [`crate::admission`] and ADR 0005). `None` is today's behaviour.
+    pub admission_policy: AdmissionPolicy,
+    /// The occupancy policy's server-chosen budget: reject a request
+    /// whole when the estimated queue wait exceeds it.
+    pub admit_max_wait: Duration,
 }
 
 impl Default for IngressConfig {
@@ -158,6 +168,8 @@ impl Default for IngressConfig {
             durability_mode: DurabilityMode::default(),
             tls: None,
             auth: None,
+            admission_policy: AdmissionPolicy::default(),
+            admit_max_wait: DEFAULT_ADMIT_MAX_WAIT,
         }
     }
 }

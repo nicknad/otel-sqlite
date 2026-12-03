@@ -32,7 +32,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Mutex;
 use std::sync::MutexGuard;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use tokio::sync::watch;
 
@@ -122,6 +122,107 @@ impl Inner {
     }
 }
 
+/// Point-in-time copy of the ticket-age evidence for diagnostics.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct TicketAgeStats {
+    /// Completed tickets whose age was recorded.
+    pub count: u64,
+    /// Highest recorded issue-to-settle age, milliseconds.
+    pub max_ms: u64,
+    /// Outstanding tickets whose issue time was evicted by the cap.
+    pub evicted: u64,
+    /// Completion-age histogram in power-of-two millisecond buckets:
+    /// index `i` counts ages in `(2^(i-1), 2^i]` milliseconds.
+    pub buckets: [u64; 20],
+}
+
+/// Queue-age evidence backing the admission diagnostics (ADR 0005):
+/// issue times of outstanding tickets plus a coarse issue-to-settle age
+/// histogram, measured entirely on the ledger seam every chunk already
+/// crosses, so no producer or consumer type changes.
+///
+/// The instrument is opt-in via `OTEL_SQLITE_DIAG_DUMP` at ledger
+/// creation; disabled, `note_issue`/`note_settle` cost one relaxed atomic
+/// read each and the histogram stays empty. Enabled, it is diagnostic
+/// runs only: the bounded map and per-settle bucket update are still
+/// lock-brief, but they are overhead a production comparison should
+/// not carry.
+#[derive(Debug, Default)]
+pub struct TicketAges {
+    enabled: AtomicBool,
+    /// Outstanding tickets: ticket -> issue time (monotonic ms).
+    /// Bounded by [`TicketAges::MAX_OUTSTANDING`]; over the cap the
+    /// oldest entry is evicted and counted, so a pathological backlog
+    /// degrades to missing ages, never unbounded memory.
+    issued_ms: Mutex<BTreeMap<u64, u64>>,
+    age_buckets: [AtomicU64; 20],
+    age_count: AtomicU64,
+    age_max_ms: AtomicU64,
+    evicted: AtomicU64,
+}
+
+impl TicketAges {
+    /// Tracked-outstanding cap: ~150k tickets is a few MB at peak backlog.
+    const MAX_OUTSTANDING: usize = 150_000;
+    const MAX_BUCKET_INDEX: u32 = 19;
+
+    fn from_env() -> Self {
+        let enabled = std::env::var_os("OTEL_SQLITE_DIAG_DUMP").is_some();
+        let ages = Self::default();
+        ages.enabled.store(enabled, Ordering::Relaxed);
+        ages
+    }
+
+    fn note_issue(&self, ticket: u64, now_ms: u64) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut issued = self
+            .issued_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if issued.len() >= Self::MAX_OUTSTANDING
+            && let Some(oldest) = issued.keys().next().copied()
+        {
+            issued.remove(&oldest);
+            self.evicted.fetch_add(1, Ordering::Relaxed);
+        }
+        issued.insert(ticket, now_ms);
+    }
+
+    fn note_settle(&self, ticket: u64, now_ms: u64) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let issued_ms = self
+            .issued_ms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&ticket);
+        let Some(issued_ms) = issued_ms else {
+            return;
+        };
+        let age_ms = now_ms.saturating_sub(issued_ms);
+        self.age_count.fetch_add(1, Ordering::Relaxed);
+        self.age_max_ms.fetch_max(age_ms, Ordering::Relaxed);
+        let bucket = age_ms.max(1).bit_width().min(Self::MAX_BUCKET_INDEX) as usize;
+        self.age_buckets[bucket].fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> TicketAgeStats {
+        let mut stats = TicketAgeStats {
+            count: self.age_count.load(Ordering::Relaxed),
+            max_ms: self.age_max_ms.load(Ordering::Relaxed),
+            evicted: self.evicted.load(Ordering::Relaxed),
+            buckets: [0; 20],
+        };
+        for (index, bucket) in stats.buckets.iter_mut().enumerate() {
+            *bucket = self.age_buckets[index].load(Ordering::Relaxed);
+        }
+        stats
+    }
+}
+
 /// Shared registry of commit tickets; cheap to clone via [`Arc`].
 ///
 /// One instance lives in [`crate::storage`]'s pipeline: ingress issues and
@@ -134,6 +235,8 @@ pub struct CommitLedger {
     next_ticket: AtomicU64,
     inner: Mutex<Inner>,
     updates: watch::Sender<Watermark>,
+    /// Opt-in issue-to-settle age evidence; see [`TicketAges`].
+    ages: TicketAges,
 }
 
 impl Default for CommitLedger {
@@ -151,6 +254,7 @@ impl CommitLedger {
         });
         Self {
             next_ticket: AtomicU64::new(0),
+            ages: TicketAges::from_env(),
             inner: Mutex::new(Inner {
                 settled_above: BTreeSet::new(),
                 committed_through: 0,
@@ -167,7 +271,9 @@ impl CommitLedger {
     /// and before it is enqueued; a ticket whose enqueue fails must be
     /// reported via [`CommitLedger::void`].
     pub fn issue(&self) -> u64 {
-        self.next_ticket.fetch_add(1, Ordering::Relaxed) + 1
+        let ticket = self.next_ticket.fetch_add(1, Ordering::Relaxed) + 1;
+        self.ages.note_issue(ticket, monotonic_millis());
+        ticket
     }
 
     /// Locks the ledger state, recovering from a poisoned mutex instead of
@@ -229,6 +335,9 @@ impl CommitLedger {
     fn settle(&self, ticket: u64, voided: bool) {
         if ticket == 0 {
             return;
+        }
+        if !voided {
+            self.ages.note_settle(ticket, monotonic_millis());
         }
         let watermark = {
             let mut inner = self.lock_inner();
@@ -309,6 +418,12 @@ impl CommitLedger {
     /// void it, and it will hold the contiguous watermark — and therefore
     /// every durable ack behind it — forever. Health sampling surfaces this
     /// via `outstanding_tickets` so a watchdog can raise the alarm.
+    /// Queue-age evidence snapshot for diagnostics; empty unless the
+    /// `OTEL_SQLITE_DIAG_DUMP` instrument was enabled at ledger creation.
+    pub fn ticket_age_stats(&self) -> TicketAgeStats {
+        self.ages.snapshot()
+    }
+
     pub fn outstanding_tickets(&self) -> u64 {
         let issued = self.next_ticket.load(Ordering::Relaxed);
         let inner = self.lock_inner();

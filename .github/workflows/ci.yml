@@ -63,6 +63,11 @@ jobs:
       - name: Format check
         run: cargo fmt --check
 
+      # Ratchet: governed files may not gain an implementation comment, and
+      # the committed allowance may only shrink. See ADR 0006.
+      - name: Comment policy (ratchet)
+        run: cargo run --quiet --manifest-path tools/comment-lint/Cargo.toml -- --check
+
       - name: Lint (workspace lints, warnings denied)
         env:
           RUSTFLAGS: -D warnings

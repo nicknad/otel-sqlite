@@ -104,6 +104,29 @@ Accepting an export request whole or rejecting it whole; there is no partial
 acceptance.
 _Avoid_: accept, backpressure, throttle
 
+**Shed**:
+Rejecting a request whole at the door because the wait it would face
+cannot fit its budget. A shed is an admission decision, never a
+mid-flight cancellation: nothing of the request was accepted, so
+nothing of it needs recalling.
+_Avoid_: throttle, load shedding, rate limit
+
+**Budget**:
+The total time a sender is willing to wait for one export request,
+stated with the request. The sink may act on it; the transport
+always does.
+_Avoid_: timeout (a mechanism, not the willingness), deadline (a point in time)
+
+**Deadline-aware admission**:
+Choosing to shed from the request's own budget, so the rejection
+threshold moves with what its sender can actually afford to wait.
+_Avoid_: per-request timeout, dynamic timeout
+
+**Occupancy admission**:
+The cheaper rival: shedding from one server-chosen wait threshold
+that every request is held to, whatever its sender can afford.
+_Avoid_: static shed, fixed limit
+
 **Durable acknowledgement**:
 A success reply that is sent only once the data is committed and would survive
 a crash.
@@ -169,6 +192,117 @@ than one config section, or guards an assembly knob no single crate owns:
 cleartext/TLS exposure, remote metrics, listen/metrics address checks, the
 watchdog-vs-batch-age rule.
 _Avoid_: global check, top-level validation
+
+### Measurement
+
+**Allocation tax**:
+The share of a stage's on-CPU time spent in malloc/free pairs, priced with
+pair costs measured at that workload's own size distribution.
+_Avoid_: allocator overhead, malloc cost
+
+**Phase attribution**:
+Labelling each allocation with the pipeline stage whose thread paid for it
+(decode, mapping, enqueue, writer transaction), via a counting allocator that
+is never compiled into production builds.
+_Avoid_: profiling, sampling
+
+**Allocator run**:
+A benchmark run whose variant identity is the process allocator and nothing else:
+same commit, same harness, same configuration.
+_Avoid_: allocator build, allocator variant
+
+**Null run**:
+The same binary measured twice, establishing the noise floor that any A/B
+claim must exceed before it is believed.
+_Avoid_: baseline run (ambiguous with the uninstrumented reference build)
+
+**Offered load**:
+The rate at which the load generator attempts to hand records over,
+independent of what the sink accepts or stores.
+_Avoid_: throughput, input rate
+
+**Goodput**:
+Records that actually landed in the database, per second, counted
+uniquely. The only throughput number a storing sink can be judged on.
+_Avoid_: throughput, accepted rate, requests per second
+
+**Saturation**:
+The offered load at which the pipeline stops keeping up; beyond it,
+extra offered load turns into waiting or rejection, never into
+storage.
+_Avoid_: max capacity, bottleneck point
+
+**Closed-loop load**:
+Sending the next request only after the previous one settles.
+Bounded concurrency: overload slows the sender before it grows the
+backlog.
+_Avoid_: pacing, feedback load
+
+**Open-loop load**:
+Offering at a fixed rate regardless of completions, so overload grows
+the backlog instead of slowing the sender.
+_Avoid_: fixed rate, injection
+
+**Manufactured overload**:
+Overload created on purpose by shrinking a capacity or slowing the
+drain, so the condition is deterministic. It must be shown to
+resemble the real thing before its numbers decide anything.
+_Avoid_: synthetic load, stress test
+
+**Queue age**:
+How long an admitted chunk waited from entering the pipeline to
+settling at the writer. The quantity every admission budget is
+really about.
+_Avoid_: wait time, queue latency
+
+**Variant**:
+One candidate in a comparison: same commit, same harness, one deliberate
+difference. The staged binary is the variant's identity.
+_Avoid_: arm (a CPU architecture this project publishes for), build,
+configuration, setting, experiment
+
+**Noise band**:
+The spread below which a measured difference is not a difference.
+Set by the null runs, never by the claim being made.
+_Avoid_: margin of error, tolerance
+
+**Amplification**:
+Extra wire attempts per stored record that overload and retries
+create: the sender's work multiplied by the sink's refusals.
+_Avoid_: retry rate, extra load
+
+**Survivor latency**:
+Latency measured only over requests that eventually succeeded. It
+improves whenever anything is rejected, so it is never the
+headline.
+_Avoid_: latency (unqualified), p99 (unqualified)
+
+**All-request latency**:
+Latency over every request, rejections and timeouts included. The
+headline number.
+_Avoid_: response time
+
+**Ambiguous outcome**:
+An attempt whose fate the client cannot know: the request may or
+may not be stored, so validation tolerates either. Timeouts and
+transport failures land here.
+_Avoid_: error, failure
+
+**False shed**:
+A rejection of a request that would have met its budget. The error
+of an admission estimator, and its real cost.
+_Avoid_: wrong rejection, misclassification
+
+**Stop condition**:
+A result, registered before the measurement, that ends the
+investigation by itself: when it fires, the feature cannot pay and
+the remaining numbers become context, not evidence for shipping.
+_Avoid_: failure criterion, kill switch
+
+**Warm-up**:
+Traffic run before the measurement window and excluded from it, so
+caches and file sizes stop moving underneath the numbers.
+_Avoid_: ramp-up, preheat
 
 ## Spelling and capitalization
 

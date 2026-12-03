@@ -151,9 +151,6 @@ impl TokenFileVault {
             return false;
         }
 
-        // Fast path: shared read lock, no I/O. Covers >99% of requests. An
-        // empty set can never match, so a revoked vault also avoids hashing
-        // the presented token.
         {
             let cached = self.read_cached();
             if !is_stale(cached.loaded_at, self.reload_interval) {
@@ -161,15 +158,11 @@ impl TokenFileVault {
             }
         }
 
-        // File I/O is owned by a background reloader when one is running:
-        // serve the current snapshot and let it refresh out of band, so a slow
-        // (or hung) filesystem can never block a request thread.
         if self.background_reload.load(Ordering::Acquire) {
             let cached = self.read_cached();
             return !cached.hashes.is_empty() && matches_any(&cached.hashes, presented_token);
         }
 
-        // No background reloader (tests and non-wired uses): reload inline.
         let hashes = self.refresh();
         !hashes.is_empty() && matches_any(&hashes, presented_token)
     }
@@ -206,8 +199,6 @@ impl TokenFileVault {
             )),
         };
 
-        // Publish under a short exclusive hold (double-checked: another
-        // thread may have reloaded while we were doing I/O).
         let (hashes, log_event) = {
             let mut cached = self.write_cached();
             if is_stale(cached.loaded_at, self.reload_interval) {
@@ -216,16 +207,10 @@ impl TokenFileVault {
                     ReloadOutcome::Loaded(parsed) if parsed.hashes.is_empty() => {
                         cached.consecutive_empty += 1;
                         if cached.consecutive_empty >= 2 {
-                            // Still empty on the next reload: not a rewrite
-                            // race but a real state — revoke, matching the
-                            // startup refusal of empty files.
                             cached.hashes.clear();
                             cached.unhealthy_since = None;
                             LogEvent::EmptyRevoked
                         } else {
-                            // Likely a botched atomic rewrite observed
-                            // mid-flight: keep serving the last known set
-                            // this once instead of bricking the pipeline.
                             LogEvent::EmptyKept
                         }
                     }
@@ -240,7 +225,6 @@ impl TokenFileVault {
                         }
                     }
                     ReloadOutcome::Revoked => {
-                        // A removed file is an explicit revoke-all.
                         let had_tokens = !cached.hashes.is_empty();
                         cached.hashes.clear();
                         cached.unhealthy_since = None;
@@ -252,10 +236,6 @@ impl TokenFileVault {
                         }
                     }
                     ReloadOutcome::Unreadable(message) | ReloadOutcome::Invalid(message) => {
-                        // Transient trouble (or an over-limit file): keep the
-                        // last known set, but only within the grace period —
-                        // past it, fail closed so a pinned-bad file cannot
-                        // defer revocation forever.
                         let since = *cached.unhealthy_since.get_or_insert(now);
                         if now.saturating_duration_since(since) >= self.max_stale_age {
                             cached.hashes.clear();
@@ -272,13 +252,10 @@ impl TokenFileVault {
                 cached.loaded_at = Some(now);
                 (cached.hashes.clone(), event)
             } else {
-                // Lost the race: someone else already reloaded.
                 (cached.hashes.clone(), LogEvent::None)
             }
         };
 
-        // Log outside the lock: tracing can block and must not extend the
-        // exclusive hold.
         match log_event {
             LogEvent::None => {}
             LogEvent::EmptyKept => tracing::warn!(
@@ -323,8 +300,6 @@ impl TokenFileVault {
     /// I/O. The thread holds only a weak reference to the vault, so it exits
     /// once the vault is dropped.
     fn spawn_background_reloader(self: &Arc<Self>) {
-        // Flip the flag first: `verify` only skips inline reloads once a
-        // reloader is actually responsible for the file.
         if self.background_reload.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -335,9 +310,6 @@ impl TokenFileVault {
             .spawn(move || {
                 loop {
                     std::thread::sleep(interval);
-                    // Upgrade only briefly: holding a strong reference across
-                    // the sleep would keep the vault alive after its owner
-                    // dropped it.
                     let Some(vault) = weak.upgrade() else { break };
                     if !vault.background_reload.load(Ordering::Acquire) {
                         break;
@@ -452,8 +424,6 @@ fn parse_token_lines(text: &str) -> Result<ParsedTokens, LoadError> {
             continue;
         }
         total += 1;
-        // Bound the hashing work itself: past the cap we only keep counting
-        // so the error reports the real size.
         if hashes.len() < MAX_TOKENS {
             hashes.push(Sha256::digest(line.as_bytes()).into());
         }
@@ -595,8 +565,6 @@ impl BearerInterceptor {
             .transpose()?
             .map(Arc::new);
         if let Some(vault) = &vault {
-            // Production wiring: reloads happen off the request path so a
-            // slow filesystem cannot stall a gRPC worker.
             vault.spawn_background_reloader();
         }
         Ok(Self { vault })
@@ -725,7 +693,6 @@ mod tests {
         assert!(intercept_bearer(&vault, request_with_token("old-token")).is_ok());
         assert_eq!(vault.loaded_token_count(), 2);
 
-        // Cutover done: removing the old line retires it.
         write_tokens(&path, &["new-token"]);
         assert!(intercept_bearer(&vault, request_with_token("old-token")).is_err());
         assert!(intercept_bearer(&vault, request_with_token("new-token")).is_ok());
@@ -739,17 +706,12 @@ mod tests {
         let mut vault = TokenFileVault::open(&path).expect("open");
         vault.reload_interval = Duration::ZERO;
 
-        // File readable -> works.
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
 
-        // File REMOVED is an explicit revoke-all: even previously valid
-        // tokens stop validating (fail closed), while a mere read hiccup
-        // would have kept the last known set.
         fs::remove_file(&path).expect("remove");
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_err());
         assert!(intercept_bearer(&vault, request_with_token("anything")).is_err());
 
-        // Recreating the file restores access without any restart.
         write_tokens(&path, &["keep-working"]);
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
     }
@@ -824,20 +786,17 @@ mod tests {
 
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
 
-        // Truncated mid-rewrite: the first observation keeps serving.
         fs::write(&path, "").expect("truncate");
         assert!(
             intercept_bearer(&vault, request_with_token("keep-working")).is_ok(),
             "first empty observation is a possible rewrite race"
         );
 
-        // Still empty on the next reload: not a race — revoke like startup.
         assert!(
             intercept_bearer(&vault, request_with_token("keep-working")).is_err(),
             "persistently empty file must revoke"
         );
 
-        // A rewritten file restores access without any restart.
         write_tokens(&path, &["keep-working"]);
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
     }
@@ -855,16 +814,12 @@ mod tests {
         fs::remove_file(&path).expect("remove");
         fs::create_dir(&path).expect("mkdir");
 
-        // Within the grace period the last known set keeps serving.
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
 
-        // Past the grace period the vault fails closed instead of honoring
-        // stale tokens forever.
         vault.max_stale_age = Duration::ZERO;
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_err());
         assert!(intercept_bearer(&vault, request_with_token("anything")).is_err());
 
-        // A readable file again restores access without any restart.
         fs::remove_dir(&path).expect("rmdir");
         write_tokens(&path, &["keep-working"]);
         assert!(intercept_bearer(&vault, request_with_token("keep-working")).is_ok());
@@ -877,7 +832,6 @@ mod tests {
     fn vault_recovers_from_a_poisoned_lock() {
         let (_dir, vault) = vault_with(&["alpha-secret"]);
 
-        // Poison the cache lock by panicking while holding it.
         std::thread::scope(|scope| {
             let outcome = scope
                 .spawn(|| {
@@ -934,8 +888,6 @@ mod tests {
         assert!(intercept_bearer(&vault, request_with_token("old-token")).is_ok());
         write_tokens(&path, &["new-token"]);
 
-        // Only the background thread can pick this up: `verify` serves the
-        // snapshot once a reloader owns I/O.
         let deadline = Instant::now() + Duration::from_secs(5);
         while intercept_bearer(&vault, request_with_token("new-token")).is_err() {
             assert!(
@@ -958,8 +910,6 @@ mod tests {
         vault.reload_interval = Duration::ZERO;
         vault.background_reload.store(true, Ordering::Release);
 
-        // An inline reload would observe the removal and revoke; the
-        // snapshot path must keep serving the last known set.
         fs::remove_file(&path).expect("remove");
         assert!(
             intercept_bearer(&vault, request_with_token("keep-working")).is_ok(),

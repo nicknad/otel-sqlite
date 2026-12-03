@@ -83,8 +83,6 @@ pub(crate) fn map_chunks(resource_logs: Vec<ResourceLogs>) -> Result<Vec<LogChun
             scope_logs,
             schema_url,
         } = item;
-        // A group with no records at all is discarded without converting its
-        // resource metadata.
         if !scope_logs.iter().any(|scope| !scope.log_records.is_empty()) {
             continue;
         }
@@ -130,8 +128,6 @@ fn convert_scope_records(scope: ScopeLogs) -> Result<Vec<LogRecord>, IngressErro
          }| (name, version, attributes),
     );
     let scope_attributes = attributes(scope_attributes)?;
-    // One shared scope per `ScopeLogs` group: every record references the
-    // same allocation and reuses the canonical attributes JSON rendered here.
     let scope = Arc::new(LogScope::new(
         scope_name,
         scope_version,
@@ -177,15 +173,12 @@ fn convert_record(value: ProtoLogRecord, scope: &Arc<LogScope>) -> Result<LogRec
             .into_id("invalid_span_id")
             .unwrap_or_default()
     };
-    // Likewise, only decode a body when the record actually has one.
     let (body, body_json) = match body {
         Some(body) => body_value(body)?,
         None => (String::new(), None),
     };
 
     let observed_time_unix_nano = timestamp(observed_time_unix_nano);
-    // OTLP: an unset `time_unix_nano` is to be treated as
-    // `observed_time_unix_nano`.
     let time_unix_nano = if time_unix_nano == 0 {
         observed_time_unix_nano
     } else {
@@ -501,8 +494,6 @@ mod tests {
         );
 
         let second = &batch.records[1];
-        // Records from one `ScopeLogs` group share the same scope allocation:
-        // no per-record string/attribute clones and one JSON rendering.
         assert!(Arc::ptr_eq(&first.scope, &second.scope));
         assert_eq!(second.severity_number, Severity::Unspecified);
         assert!(!second.has_trace());
@@ -567,7 +558,6 @@ mod tests {
 
         let batch = try_convert_batch(proto).expect("structured bodies are valid");
 
-        // Sorted ascending keys, JSON escaping, duplicate keys collapse.
         assert_eq!(
             batch.records[0].body_json.as_deref(),
             Some(r#"{"a":"x\"y","b":1}"#)
@@ -598,13 +588,10 @@ mod tests {
             (chunk.records[0].trace_id, chunk.records[0].span_id)
         };
 
-        // Wrong-length ids carry no trace association: zeroed, request kept.
         assert_eq!(convert(vec![1, 2], vec![9; 8]), ([0; 16], [9; 8]));
         assert_eq!(convert(vec![7; 16], vec![1]), ([7; 16], [0; 8]));
-        // Present-but-all-zeroes ids are invalid per the OTLP spec: zeroed.
         assert_eq!(convert(vec![0; 16], vec![9; 8]), ([0; 16], [9; 8]));
         assert_eq!(convert(vec![7; 16], vec![0; 8]), ([7; 16], [0; 8]));
-        // Absent ids (empty) are valid "no trace context".
         assert_eq!(convert(vec![], vec![]), ([0; 16], [0; 8]));
     }
 
@@ -931,7 +918,6 @@ mod tests {
 
     #[test]
     fn validate_rejects_over_deep_attribute_nesting() {
-        // 40 levels of ArrayValue(ArrayValue(...)) around a leaf.
         let mut value = AnyValue {
             value: Some(Value::StringValue("leaf".to_owned())),
         };

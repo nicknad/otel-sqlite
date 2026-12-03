@@ -1,0 +1,33 @@
+# comment-lint baseline: allowed comment lines per governed file.
+# Regenerate with: cargo run --quiet --manifest-path tools/comment-lint/Cargo.toml -- --baseline
+# Allowances only go down; growth needs --allow-raise and a reviewed reason.
+crates/otel-sqlite-ingress/src/admission.rs	1
+crates/otel-sqlite-ingress/src/auth.rs	15
+crates/otel-sqlite-ingress/src/config.rs	9
+crates/otel-sqlite-ingress/src/enqueue.rs	22
+crates/otel-sqlite-ingress/src/grpc.rs	15
+crates/otel-sqlite-ingress/src/health.rs	4
+crates/otel-sqlite-ingress/src/lib.rs	7
+crates/otel-sqlite-ingress/src/logs.rs	33
+crates/otel-sqlite-ingress/src/mapping/budget.rs	4
+crates/otel-sqlite-ingress/src/mapping/common.rs	14
+crates/otel-sqlite-ingress/src/mapping/logs.rs	27
+crates/otel-sqlite-ingress/src/mapping/mod.rs	3
+crates/otel-sqlite-ingress/src/shutdown.rs	2
+crates/otel-sqlite-storage/src/backup.rs	17
+crates/otel-sqlite-storage/src/batcher.rs	51
+crates/otel-sqlite-storage/src/command/identity.rs	3
+crates/otel-sqlite-storage/src/command/logs.rs	4
+crates/otel-sqlite-storage/src/command/mod.rs	1
+crates/otel-sqlite-storage/src/error.rs	6
+crates/otel-sqlite-storage/src/lib.rs	18
+crates/otel-sqlite-storage/src/maintenance.rs	6
+crates/otel-sqlite-storage/src/migration.rs	8
+crates/otel-sqlite-storage/src/origin_buffers.rs	5
+crates/otel-sqlite-storage/src/permissions.rs	5
+crates/otel-sqlite-storage/src/query.rs	1
+crates/otel-sqlite-storage/src/search.rs	4
+crates/otel-sqlite-storage/src/sqlite.rs	10
+crates/otel-sqlite-storage/src/transaction_group.rs	11
+crates/otel-sqlite-storage/src/writer.rs	31
+total	337

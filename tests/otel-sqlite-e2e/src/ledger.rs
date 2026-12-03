@@ -50,7 +50,9 @@ impl Ledger {
                         .push(range);
                 }
             }
-            OutcomeKind::Rejected => {
+            // A permanently rejected request and a shed-exhausted chain both
+            // leave nothing enqueued, so the range lands in the rejected set.
+            OutcomeKind::Rejected | OutcomeKind::ShedExhausted => {
                 self.rejected_ranges
                     .lock()
                     .expect("ledger lock")

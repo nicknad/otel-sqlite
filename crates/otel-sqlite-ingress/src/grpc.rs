@@ -84,6 +84,12 @@ async fn run(
     let addr: SocketAddr = config.socket_addr()?;
     let config = Arc::new(config);
 
+    // Feature-gated allocation histogram reporter; a no-op without
+    // OTEL_ALLOC_REPORT_DIR, so an instrumented build still serves normally
+    // when the variable is unset.
+    #[cfg(feature = "alloc-instrument")]
+    otel_sqlite_test_support::alloc_instrument::start_periodic_reporter();
+
     // TLS is transport-level; mTLS (client_ca present) additionally makes
     // every connection authenticate with a CA-signed client certificate.
     let tls_config = config.tls.as_ref().map(server_tls_config).transpose()?;
@@ -147,6 +153,10 @@ async fn run(
         } => {}
     }
 
+    // One last histogram at graceful shutdown (same env opt-in; best effort).
+    #[cfg(feature = "alloc-instrument")]
+    otel_sqlite_test_support::alloc_instrument::flush_report();
+
     Ok(())
 }
 
@@ -188,5 +198,3 @@ pub fn validate_tls_material(tls: &TlsConfig) -> Result<(), IngressError> {
         .map_err(|source| IngressError::Tls(source.to_string()))?;
     Ok(())
 }
-
-// `wait_for_halt` is defined in `shutdown` and shared with `health`.

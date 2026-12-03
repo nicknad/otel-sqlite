@@ -6,6 +6,7 @@ mod check_cli;
 mod config;
 mod gencerts;
 mod healthcheck;
+mod query_cli;
 
 use anyhow::{Context, Result};
 use otel_sqlite::{Pipeline, PipelineSpecs};
@@ -47,6 +48,7 @@ Commands:
   restore       restore a backup into a clean directory
   verify        run integrity/foreign-key/row-count checks on a database
   check         non-mutating preflight: config, TLS, tokens and DB schema
+  query         read stored logs back (filters, full-text search, JSON)
 
 Options:
   -h, --help    print this help
@@ -91,6 +93,22 @@ async fn main() -> Result<()> {
             let rest = cli_args.collect::<Vec<_>>();
             let args = backup_cli::parse_verify_args(&rest)?;
             return backup_cli::run_verify(&args);
+        }
+        Some("query") => {
+            let rest = cli_args.collect::<Vec<_>>();
+            let args = match query_cli::parse_args(&rest) {
+                Ok(args) => args,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    eprintln!("run `otel-sqlite query --help` for usage");
+                    std::process::exit(2);
+                }
+            };
+            if args.help {
+                query_cli::print_usage();
+                return Ok(());
+            }
+            return query_cli::run(&args);
         }
         Some("check") => {
             let rest = cli_args.collect::<Vec<_>>();
@@ -177,7 +195,61 @@ async fn main() -> Result<()> {
         config.storage.sqlite_path.display()
     );
 
+    // Admission diagnostics (ADR 0005 campaign): when OTEL_SQLITE_DIAG_DUMP
+    // names a file, a sampler thread appends one JSON line per 250 ms of
+    // ingest depth, commit watermark and ticket-age evidence. The handles
+    // are clones taken before serving; the thread is joined before drain so
+    // the file ends inside the serving window.
+    let diag_handle = std::env::var("OTEL_SQLITE_DIAG_DUMP")
+        .ok()
+        .filter(|path| !path.is_empty())
+        .map(|path| {
+            let (ingest, ledger) = pipeline.admission_diag_handles();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_thread = std::sync::Arc::clone(&stop);
+            let handle = std::thread::spawn(move || {
+                use std::io::Write as _;
+                let mut file = match std::fs::File::create(&path) {
+                    Ok(file) => file,
+                    Err(error) => {
+                        eprintln!("diag dump disabled: cannot create {path}: {error}");
+                        return;
+                    }
+                };
+                while !stop_thread.load(std::sync::atomic::Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                    let ages = ledger.ticket_age_stats();
+                    let watermark = ledger.watermark().committed_through;
+                    let outstanding = ledger.outstanding_tickets();
+                    let buckets = ages
+                        .buckets
+                        .iter()
+                        .map(u64::to_string)
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    let _ = writeln!(
+                        file,
+                        "{{\"t_ms\":{},\"depth\":{},\"wm\":{},\"out\":{},\"age_count\":{},\"age_max_ms\":{},\"age_evicted\":{},\"age_buckets\":[{}]}}",
+                        otel_sqlite_core::time::monotonic_millis(),
+                        ingest.len(),
+                        watermark,
+                        outstanding,
+                        ages.count,
+                        ages.max_ms,
+                        ages.evicted,
+                        buckets
+                    );
+                }
+            });
+            (handle, stop)
+        });
+
     let serve_result = pipeline.serve().await;
+
+    if let Some((handle, stop)) = diag_handle {
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = handle.join();
+    }
 
     // Shutdown order lives behind Pipeline::drain: ingress stopped (serve
     // returned) -> flush barrier -> stop observation -> stop maintenance

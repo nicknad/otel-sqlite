@@ -1298,9 +1298,11 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "otel-sqlite"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
+ "crossbeam-channel",
+ "hex",
  "libc",
  "metrics-exporter-prometheus",
  "otel-sqlite-core",
@@ -1324,7 +1326,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "serde",
@@ -1334,7 +1336,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-e2e"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -1348,6 +1350,7 @@ dependencies = [
  "otel-sqlite-runtime",
  "otel-sqlite-storage",
  "otel-sqlite-test-support",
+ "prost",
  "rand 0.10.4",
  "rusqlite",
  "serde",
@@ -1362,13 +1365,14 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-ingress"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "criterion",
  "crossbeam-channel",
  "metrics",
  "otel-sqlite-core",
  "otel-sqlite-storage",
+ "otel-sqlite-test-support",
  "prost",
  "protoc-bin-vendored",
  "rcgen",
@@ -1388,7 +1392,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "crossbeam-channel",
  "metrics",
@@ -1404,7 +1408,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-storage"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "criterion",
@@ -1426,7 +1430,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-test-support"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "rusqlite",
  "tempfile",
@@ -1491,9 +1495,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkg-config"
@@ -2059,9 +2063,9 @@ dependencies = [
 
 [[package]]
 name = "sha2"
-version = "0.11.2"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5b0e5c7d67bc53f435386b2130fdc900488c5703770f6d8a4633060e34288a27"
+checksum = "820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c"
 dependencies = [
  "cfg-if",
  "cpufeatures",
@@ -2195,7 +2199,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd"
 dependencies = [
  "fastrand",
- "getrandom 0.4.3",
+ "getrandom 0.3.4",
  "once_cell",
  "rustix",
  "windows-sys 0.52.0",

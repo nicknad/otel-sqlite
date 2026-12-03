@@ -4,11 +4,13 @@
 /target-container-fuzz/
 
 # Fuzzing byproducts (corpus seeds may be committed deliberately;
-# crash artifacts and raw corpora are not)
+# crash artifacts and raw corpora are not). The fuzz workspace's
+# Cargo.lock IS committed: CI re-resolves otherwise, and a fresh
+# resolution can be held back by the dependency cooldown or by yanked
+# releases, breaking the fuzz gate through no change of ours.
 /fuzz/target/
 /fuzz/artifacts/
 /fuzz/coverage/
-/fuzz/Cargo.lock
 
 # Runtime/dev artifacts: default sqlite DB and `otel-sqlite gen-certs`
 # output (never commit private keys)
@@ -23,3 +25,7 @@
 /results/
 /.idea/
 /.agents/
+/.dsh/
+
+# Standalone tool build output (each tool is its own workspace)
+/tools/comment-lint/target/

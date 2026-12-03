@@ -78,11 +78,6 @@ pub(crate) fn analyze(conn: &Connection) -> Result<(), StorageError> {
 }
 
 pub(crate) fn vacuum(conn: &Connection) -> Result<(), StorageError> {
-    // Prefer incremental vacuum: frees freelist pages without rewriting the
-    // entire file, so ingestion stalls for milliseconds, not seconds. Only
-    // effective when `auto_vacuum = INCREMENTAL` (set for new databases in
-    // `sqlite::open`); legacy databases convert once via a full VACUUM and
-    // are incremental thereafter.
     if auto_vacuum_mode(conn)? == INCREMENTAL_AUTO_VACUUM {
         incremental_vacuum(conn)
     } else {
@@ -237,16 +232,10 @@ pub(crate) fn enforce_size_quota(
         bytes_before: database_bytes(db_path),
         ..Default::default()
     };
-    // Fold the WAL into the main file so sizes observed below reflect
-    // committed state. A checkpoint failure (busy reader) makes reclaimed
-    // bytes unobservable: stop rather than evict blindly.
     if !try_checkpoint_truncate(conn) {
         report.bytes_after = database_bytes(db_path);
         return Ok(report);
     }
-    // Legacy databases were created without auto-vacuum and need a one-time
-    // converting VACUUM before deletions can shrink the file; without it the
-    // loop below would evict batch after batch without ever fitting.
     if auto_vacuum_mode(conn)? != INCREMENTAL_AUTO_VACUUM {
         convert_to_incremental_vacuum(conn)?;
     }
@@ -257,15 +246,8 @@ pub(crate) fn enforce_size_quota(
         let deleted = prune_oldest_batch(conn)?;
         report.log_events += deleted;
         if deleted == 0 {
-            // Nothing left to evict: the remaining bytes are schema/freelist
-            // that cannot be reclaimed further.
             break;
         }
-        // `DELETE` lands in the WAL and never shrinks the main file, so fold
-        // it in, reclaim the freelist, and fold the reclamation too before
-        // the next size check. Without this every round deletes another full
-        // batch while the measured size never decreases, wiping far more
-        // history than the quota requires.
         if !try_checkpoint_truncate(conn) {
             break;
         }
@@ -274,8 +256,6 @@ pub(crate) fn enforce_size_quota(
             break;
         }
     }
-    // One orphan-dimension sweep for everything evicted above (cheaper than
-    // per-batch when several rounds ran).
     if report.log_events > 0 {
         let tx = conn.transaction()?;
         let mut sweep = PruneReport::default();
@@ -465,7 +445,6 @@ mod tests {
 
         let wal = crate::permissions::sidecar_path(&path, "-wal");
 
-        // A reader holding a snapshot prevents the WAL from being reset.
         let reader = Connection::open(&path).expect("reader");
         reader
             .execute_batch("BEGIN; SELECT COUNT(*) FROM log_event;")

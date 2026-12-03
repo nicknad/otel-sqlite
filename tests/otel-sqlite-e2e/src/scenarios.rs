@@ -410,6 +410,12 @@ pub async fn run_scenario(
             records_ambiguous: counters.records_ambiguous,
             requests_failed: counters.requests_failed,
             requests_timed_out: counters.requests_timed_out,
+            attempts_total: counters.attempts_total,
+            attempts_shed: counters.attempts_shed,
+            requests_retried: counters.requests_retried,
+            records_shed_exhausted: counters.records_shed_exhausted,
+            retryinfo_seen: counters.retryinfo_seen,
+            retryinfo_honored: counters.retryinfo_honored,
             achieved_generated_records_per_second: counters.records_generated as f64
                 / raw.measured_seconds,
             achieved_accepted_records_per_second: counters.records_accepted as f64
@@ -427,6 +433,8 @@ pub async fn run_scenario(
             },
             results,
             latency_ms: Some(LatencyPercentiles::from_histogram(&raw.latency_us)),
+            request_latency_ms: Some(LatencyPercentiles::from_histogram(&raw.request_latency_us)),
+            survivor_latency_ms: Some(LatencyPercentiles::from_histogram(&raw.survivor_latency_us)),
             queue: QueueObservations::from_window(&window),
             pipeline_metrics: window,
             drained_rows: persisted,

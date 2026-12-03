@@ -14,7 +14,9 @@ use serde::Serialize;
 use tokio::time::Instant as TokioInstant;
 
 use crate::accounting::RunAccounting;
-use crate::client::{ClientCounters, LatencyHistogram, LoadClient, OutcomeKind, SequenceAllocator};
+use crate::client::{
+    ClientCounters, LatencyHistogram, LoadClient, OutcomeKind, RetryPolicy, SequenceAllocator,
+};
 use crate::db;
 use crate::generator::WorkloadSpec;
 use crate::ledger::Ledger;
@@ -91,12 +93,23 @@ pub(crate) struct LoadRequest {
     pub request_timeout: Duration,
     pub transport_failures: TransportFailurePolicy,
     pub sampling: Option<SamplingConfig>,
+    /// Sent as the `grpc-timeout` header on every attempt when set.
+    pub grpc_timeout: Option<Duration>,
+    /// Retry behaviour for retryable server verdicts.
+    pub retry: RetryPolicy,
+    /// Base seed for per-worker retry jitter (deterministic per run).
+    pub jitter_seed: u64,
 }
 
 #[derive(Debug)]
 pub(crate) struct LoadRun {
     pub accounting: RunAccounting,
     pub latency_us: hdrhistogram::Histogram<u64>,
+    /// Per-logical-request latency (all attempts plus backoff),
+    /// microseconds.
+    pub request_latency_us: hdrhistogram::Histogram<u64>,
+    /// Latency of the accepting attempt of eventually-succeeded requests.
+    pub survivor_latency_us: hdrhistogram::Histogram<u64>,
     pub samples: Vec<SamplePoint>,
     pub measured_seconds: f64,
 }
@@ -112,6 +125,11 @@ async fn worker_loop(
     latencies: Arc<LatencyHistogram>,
     counters: Arc<ClientCounters>,
     request_timeout: Duration,
+    grpc_timeout: Option<Duration>,
+    retry: RetryPolicy,
+    jitter_seed: u64,
+    request_latencies: Arc<LatencyHistogram>,
+    survivor_latencies: Arc<LatencyHistogram>,
     transport_failures: TransportFailurePolicy,
     deadline: TokioInstant,
 ) -> anyhow::Result<()> {
@@ -121,7 +139,12 @@ async fn worker_loop(
         allocator,
         records_per_request,
         request_timeout,
+        grpc_timeout,
+        retry,
+        jitter_seed,
         latencies,
+        request_latencies,
+        survivor_latencies,
         counters,
     )
     .await?;
@@ -151,7 +174,8 @@ async fn worker_loop(
             }
             OutcomeKind::AllAccepted
             | OutcomeKind::PartiallyRejected { .. }
-            | OutcomeKind::Rejected => {
+            | OutcomeKind::Rejected
+            | OutcomeKind::ShedExhausted => {
                 consecutive_failures = 0;
             }
         }
@@ -174,6 +198,9 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
         offered_records_per_second,
         duration,
         request_timeout,
+        grpc_timeout,
+        retry,
+        jitter_seed,
         transport_failures,
         sampling,
     } = request;
@@ -181,6 +208,8 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
     let allocator = Arc::new(SequenceAllocator::new(0));
     let ledger = Arc::new(Ledger::new());
     let latencies = Arc::new(LatencyHistogram::new());
+    let request_latencies = Arc::new(LatencyHistogram::new());
+    let survivor_latencies = Arc::new(LatencyHistogram::new());
     let counters = Arc::new(ClientCounters::default());
 
     let offered_request_rate = offered_records_per_second
@@ -200,7 +229,7 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
 
     let started = Instant::now();
     let mut workers = Vec::with_capacity(clients);
-    for _ in 0..clients {
+    for worker_index in 0..clients {
         workers.push(tokio::spawn(worker_loop(
             endpoint.clone(),
             Arc::clone(&spec),
@@ -211,6 +240,11 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
             Arc::clone(&latencies),
             Arc::clone(&counters),
             request_timeout,
+            grpc_timeout,
+            retry,
+            jitter_seed + worker_index as u64,
+            Arc::clone(&request_latencies),
+            Arc::clone(&survivor_latencies),
             transport_failures,
             deadline,
         )));
@@ -253,6 +287,8 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
     Ok(LoadRun {
         accounting,
         latency_us: latencies.snapshot().await,
+        request_latency_us: request_latencies.snapshot().await,
+        survivor_latency_us: survivor_latencies.snapshot().await,
         samples,
         measured_seconds,
     })
@@ -279,7 +315,14 @@ pub(crate) async fn execute_load(
         offered_records_per_second: params.offered_records_per_second,
         duration: Duration::from_secs(params.duration_secs),
         request_timeout: context.request_timeout,
-        transport_failures: TransportFailurePolicy::Abort,
+        grpc_timeout: context.grpc_timeout,
+        retry: context.retry,
+        jitter_seed: context.seed,
+        transport_failures: if context.tolerate_transport_failures {
+            TransportFailurePolicy::Tolerate
+        } else {
+            TransportFailurePolicy::Abort
+        },
         sampling: Some(SamplingConfig {
             telemetry: context.telemetry.clone(),
             db_path: context.db_path.clone(),

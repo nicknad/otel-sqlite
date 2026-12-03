@@ -187,9 +187,6 @@ fn migrate_inner(conn: &mut Connection, target_version: Option<&str>) -> Result<
     let mut applied: Vec<String> = read_applied_versions(conn)?;
     let fresh = applied.is_empty() && !table_exists(conn, "log_event")?;
 
-    // Downgrade guard: an older binary must refuse to run against a database
-    // stamped by a newer one. Proceeding would silently write a schema that
-    // the newer binary cannot reason about (or worse, misread).
     let newest_known = latest_schema_version();
     if let Some(newest_applied) = applied.iter().max()
         && newest_applied.as_str() > newest_known

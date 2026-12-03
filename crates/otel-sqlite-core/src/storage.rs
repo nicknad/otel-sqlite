@@ -52,6 +52,7 @@ pub use command::{
     RecordSegment, WriteCommand,
 };
 pub use commit::{
-    CommitLedger, CommitLedgerClosed, CommitOutcome, TicketProgress, TicketState, Watermark,
+    CommitLedger, CommitLedgerClosed, CommitOutcome, TicketAgeStats, TicketProgress, TicketState,
+    Watermark,
 };
 pub use durability::{DurabilityMode, SyncMode};

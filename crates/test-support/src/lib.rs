@@ -9,6 +9,11 @@ use std::time::{Duration, Instant};
 
 use rusqlite::{Connection, OpenFlags};
 
+/// Feature-gated allocation instrumentation shared by the ingress and storage
+/// crates' opt-in `alloc-instrument` builds; see the module docs for the
+/// accuracy and overhead contract.
+pub mod alloc_instrument;
+
 /// Polls `predicate` every few milliseconds until it returns `true` or
 /// `timeout` elapses. Returns whether the predicate succeeded in time.
 pub fn wait_until(timeout: Duration, mut predicate: impl FnMut() -> bool) -> bool {

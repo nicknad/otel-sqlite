@@ -32,6 +32,16 @@ pub struct ResultsSummary {
     pub records_ambiguous: u64,
     pub requests_failed: u64,
     pub requests_timed_out: u64,
+    /// Total wire attempts (retries included).
+    pub attempts_total: u64,
+    /// Attempts that received a retryable server `UNAVAILABLE`.
+    pub attempts_shed: u64,
+    /// Logical requests that performed at least one retry.
+    pub requests_retried: u64,
+    /// Records whose whole attempt chain ended shed.
+    pub records_shed_exhausted: u64,
+    pub retryinfo_seen: u64,
+    pub retryinfo_honored: u64,
     pub achieved_generated_records_per_second: f64,
     pub achieved_accepted_records_per_second: f64,
 }
@@ -184,6 +194,11 @@ pub struct StepReport {
     pub workload: WorkloadSummary,
     pub results: ResultsSummary,
     pub latency_ms: Option<LatencyPercentiles>,
+    /// Per-logical-request latency (attempts plus backoff).
+    pub request_latency_ms: Option<LatencyPercentiles>,
+    /// Survivor-only latency: the accepting attempt of requests that
+    /// eventually succeeded. Reported separately, never the headline.
+    pub survivor_latency_ms: Option<LatencyPercentiles>,
     pub pipeline_metrics: WindowReport,
     pub queue: QueueObservations,
     /// Rows observed for this run id when the drain poll finished.
@@ -225,6 +240,16 @@ pub fn print_step_summary(report: &StepReport) {
     );
     println!("Rejected:              {}", results.records_rejected);
     println!("Ambiguous:             {}", results.records_ambiguous);
+    if results.attempts_total > results.requests {
+        println!(
+            "Attempts:              {} (retried requests: {}, shed attempts: {})",
+            results.attempts_total, results.requests_retried, results.attempts_shed
+        );
+        println!(
+            "Shed-exhausted:        {} records (retryinfo seen/honored: {}/{})",
+            results.records_shed_exhausted, results.retryinfo_seen, results.retryinfo_honored
+        );
+    }
 
     if let Some(latency) = &report.latency_ms {
         println!("Latency:");
@@ -232,6 +257,18 @@ pub fn print_step_summary(report: &StepReport) {
         println!("  p95:                 {:.2} ms", latency.p95_ms);
         println!("  p99:                 {:.2} ms", latency.p99_ms);
         println!("  p99.9:               {:.2} ms", latency.p999_ms);
+        println!("  max:                 {:.2} ms", latency.max_ms);
+    }
+    if let Some(latency) = &report.survivor_latency_ms {
+        println!("Survivor latency (accepting attempt only):");
+        println!("  p50:                 {:.2} ms", latency.p50_ms);
+        println!("  p99:                 {:.2} ms", latency.p99_ms);
+        println!("  max:                 {:.2} ms", latency.max_ms);
+    }
+    if let Some(latency) = &report.request_latency_ms {
+        println!("Request latency (attempts + backoff):");
+        println!("  p50:                 {:.2} ms", latency.p50_ms);
+        println!("  p99:                 {:.2} ms", latency.p99_ms);
         println!("  max:                 {:.2} ms", latency.max_ms);
     }
 

@@ -193,7 +193,6 @@ mod tests {
         let dir = tempfile::tempdir().expect("tmpdir");
         let db = dir.path().join("otel-logs.db");
         make_world_readable(&db);
-        // Only some sidecars exist yet — the rest appear on later writes.
         for suffix in ["-wal", "-shm"] {
             let mut sidecar = db.as_os_str().to_owned();
             sidecar.push(suffix);
