@@ -27,7 +27,7 @@ tokio = { version = "1.54.1", features = [
 ] }
 tokio-stream = "0.1"
 thiserror = "2"
-metrics = "0.24"
+metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.18", default-features = false, features = ["http-listener"] }
 rusqlite = { version = "0.43.0", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
