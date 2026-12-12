@@ -1285,7 +1285,7 @@ checksum = "d6790f58c7ff633d8771f42965289203411a5e5c68388703c06e14f24770b41e"
 
 [[package]]
 name = "otel-sqlite"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "crossbeam-channel",
@@ -1313,7 +1313,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-core"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "serde",
@@ -1323,7 +1323,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-e2e"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -1352,7 +1352,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-ingress"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "criterion",
  "crossbeam-channel",
@@ -1379,7 +1379,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-runtime"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "crossbeam-channel",
  "metrics",
@@ -1395,7 +1395,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-storage"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "aes-gcm",
  "criterion",
@@ -1417,7 +1417,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-test-support"
-version = "0.5.0"
+version = "0.5.1"
 dependencies = [
  "rusqlite",
  "tempfile",
