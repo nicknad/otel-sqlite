@@ -32,9 +32,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use otel_sqlite_core::storage::SyncMode;
+use otel_sqlite_e2e::client::ClientCounters;
 use otel_sqlite_e2e::crash::{
     CrashServerConfig, LoadParams, assert_valid, assert_valid_recovery, run_load,
-    write_server_config,
+    run_load_with_counters, write_server_config,
 };
 use otel_sqlite_e2e::generator::WorkloadSpec;
 
@@ -235,6 +236,23 @@ fn healthcheck_reports_serving(endpoint: &str) -> bool {
     status.success()
 }
 
+/// Waits until the load driver records at least one acknowledged record, so
+/// WAL growth alone cannot arm a kill before any response has returned.
+fn wait_for_acknowledged_record(counters: &ClientCounters, timeout: Duration) {
+    let started = Instant::now();
+    while counters
+        .records_accepted
+        .load(std::sync::atomic::Ordering::Relaxed)
+        == 0
+    {
+        assert!(
+            started.elapsed() < timeout,
+            "server did not acknowledge a record within {timeout:?}"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
 /// Core crash-recovery scenario, run for `synchronous = normal` and `full`:
 /// boot, load, kill mid-WAL-write with requests in flight, restart on the
 /// same database, assert no acknowledged loss, then prove live traffic.
@@ -254,9 +272,14 @@ async fn crash_recovery_acknowledges_are_durable(sync: SyncMode) {
     params.duration = Duration::from_secs(6);
     let endpoint = server.endpoint.clone();
     let spec = workload_spec("crash-a");
-    let load = tokio::spawn(async move { run_load(&endpoint, spec, &params).await });
+    let counters = std::sync::Arc::new(ClientCounters::default());
+    let load = tokio::spawn({
+        let counters = std::sync::Arc::clone(&counters);
+        async move { run_load_with_counters(&endpoint, spec, &params, Some(counters)).await }
+    });
 
     // Kill during active WAL writes, with requests in flight.
+    wait_for_acknowledged_record(&counters, Duration::from_secs(15));
     wait_wal_active(&server.db_path, Duration::from_secs(15));
     std::thread::sleep(Duration::from_millis(300));
     let _ = kill_process(&mut server);

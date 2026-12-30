@@ -99,6 +99,8 @@ pub(crate) struct LoadRequest {
     pub retry: RetryPolicy,
     /// Base seed for per-worker retry jitter (deterministic per run).
     pub jitter_seed: u64,
+    /// Optional shared counters so callers can observe progress before return.
+    pub counters: Option<Arc<ClientCounters>>,
 }
 
 #[derive(Debug)]
@@ -203,6 +205,7 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
         jitter_seed,
         transport_failures,
         sampling,
+        counters,
     } = request;
 
     let allocator = Arc::new(SequenceAllocator::new(0));
@@ -210,7 +213,7 @@ pub(crate) async fn run_load(request: LoadRequest) -> anyhow::Result<LoadRun> {
     let latencies = Arc::new(LatencyHistogram::new());
     let request_latencies = Arc::new(LatencyHistogram::new());
     let survivor_latencies = Arc::new(LatencyHistogram::new());
-    let counters = Arc::new(ClientCounters::default());
+    let counters = counters.unwrap_or_default();
 
     let offered_request_rate = offered_records_per_second
         .map(|records_per_sec| records_per_sec as f64 / records_per_request as f64);
@@ -327,6 +330,7 @@ pub(crate) async fn execute_load(
             telemetry: context.telemetry.clone(),
             db_path: context.db_path.clone(),
         }),
+        counters: None,
     })
     .await
 }

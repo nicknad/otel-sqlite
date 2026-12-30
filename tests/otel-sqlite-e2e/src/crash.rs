@@ -9,12 +9,14 @@
 //! accounting (`generated = accepted + rejected + ambiguous`).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use otel_sqlite_core::storage::SyncMode;
 use serde::Serialize;
 
 use crate::accounting::RunAccounting;
+use crate::client::ClientCounters;
 use crate::generator::WorkloadSpec;
 use crate::runner::{LoadRequest, TransportFailurePolicy};
 use crate::validation;
@@ -172,9 +174,18 @@ pub async fn run_load(
     spec: WorkloadSpec,
     params: &LoadParams,
 ) -> anyhow::Result<LoadOutcome> {
+    run_load_with_counters(endpoint, spec, params, None).await
+}
+
+pub async fn run_load_with_counters(
+    endpoint: &str,
+    spec: WorkloadSpec,
+    params: &LoadParams,
+    counters: Option<Arc<ClientCounters>>,
+) -> anyhow::Result<LoadOutcome> {
     let run = crate::runner::run_load(LoadRequest {
         endpoint: endpoint.to_owned(),
-        spec: std::sync::Arc::new(spec),
+        spec: Arc::new(spec),
         clients: params.clients,
         records_per_request: params.records_per_request,
         offered_records_per_second: params.offered_records_per_second,
@@ -185,6 +196,7 @@ pub async fn run_load(
         jitter_seed: 0,
         transport_failures: TransportFailurePolicy::Tolerate,
         sampling: None,
+        counters,
     })
     .await?;
     Ok(run.accounting)
