@@ -7,6 +7,7 @@ mod config;
 mod gencerts;
 mod healthcheck;
 mod query_cli;
+mod spans_cli;
 
 use anyhow::{Context, Result};
 use otel_sqlite::{Pipeline, PipelineSpecs};
@@ -49,6 +50,8 @@ Commands:
   verify        run integrity/foreign-key/row-count checks on a database
   check         non-mutating preflight: config, TLS, tokens and DB schema
   query         read stored logs back (filters, full-text search, JSON)
+  spans         read stored spans back (filters, JSON)
+  trace         list one trace's spans in chronological order
 
 Options:
   -h, --help    print this help
@@ -109,6 +112,38 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
             return query_cli::run(&args);
+        }
+        Some("spans") => {
+            let rest = cli_args.collect::<Vec<_>>();
+            let args = match spans_cli::parse_spans_args(&rest) {
+                Ok(args) => args,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    eprintln!("run `otel-sqlite spans --help` for usage");
+                    std::process::exit(2);
+                }
+            };
+            if args.help {
+                spans_cli::print_spans_usage();
+                return Ok(());
+            }
+            return spans_cli::run_spans(&args);
+        }
+        Some("trace") => {
+            let rest = cli_args.collect::<Vec<_>>();
+            let args = match spans_cli::parse_trace_args(&rest) {
+                Ok(args) => args,
+                Err(error) => {
+                    eprintln!("{error:#}");
+                    eprintln!("run `otel-sqlite trace --help` for usage");
+                    std::process::exit(2);
+                }
+            };
+            if args.help {
+                spans_cli::print_trace_usage();
+                return Ok(());
+            }
+            return spans_cli::run_trace(&args);
         }
         Some("check") => {
             let rest = cli_args.collect::<Vec<_>>();

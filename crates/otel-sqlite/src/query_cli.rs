@@ -372,7 +372,7 @@ fn write_table(writer: &mut impl Write, rows: &[LogRow], header: bool) -> io::Re
 }
 
 /// A table row's timestamp: UTC, millisecond precision, fixed width.
-fn format_table_time(ns: i64) -> String {
+pub(crate) fn format_table_time(ns: i64) -> String {
     let parts = civil_parts(ns);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
@@ -387,7 +387,7 @@ fn format_table_time(ns: i64) -> String {
 }
 
 /// Collapses control characters to spaces and clips the result.
-fn one_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text
         .chars()
         .map(|character| {
@@ -407,7 +407,7 @@ fn one_line(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_owned()
     } else {
@@ -447,7 +447,7 @@ fn civil_parts(ns: i64) -> CivilParts {
 
 /// Formats Unix nanoseconds as RFC 3339 in UTC, trimming trailing zeroes in
 /// the fractional part.
-fn format_rfc3339(ns: i64) -> String {
+pub(crate) fn format_rfc3339(ns: i64) -> String {
     let parts = civil_parts(ns);
     if parts.nanos == 0 {
         return format!(
@@ -463,7 +463,7 @@ fn format_rfc3339(ns: i64) -> String {
     )
 }
 
-fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> {
+pub(crate) fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> {
     match iter.next() {
         Some(value) if !value.starts_with("--") => Ok(value),
         Some(value) => bail!("flag {flag} needs a value, got {value}"),
@@ -471,7 +471,7 @@ fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> 
     }
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
+pub(crate) fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     if slot.is_some() {
         bail!("flag {flag} was given more than once");
     }
@@ -479,7 +479,7 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_order(raw: &str) -> Result<SortOrder> {
+pub(crate) fn parse_order(raw: &str) -> Result<SortOrder> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "asc" | "oldest" | "oldest-first" => Ok(SortOrder::OldestFirst),
         "desc" | "newest" | "newest-first" => Ok(SortOrder::NewestFirst),
@@ -487,7 +487,7 @@ fn parse_order(raw: &str) -> Result<SortOrder> {
     }
 }
 
-fn parse_format(raw: &str) -> Result<Format> {
+pub(crate) fn parse_format(raw: &str) -> Result<Format> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "table" => Ok(Format::Table),
         "json" => Ok(Format::Json),
@@ -516,7 +516,7 @@ fn parse_severity(raw: &str) -> Result<u8> {
     Ok(severity as u8)
 }
 
-fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
+pub(crate) fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
     let trimmed = raw.trim();
     let bytes = hex::decode(trimmed)
         .with_context(|| format!("--trace-id must be 32 hex characters, got {trimmed}"))?;
@@ -527,7 +527,7 @@ fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
-fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
+pub(crate) fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
     if let Some((key, value)) = raw.split_once('=') {
         if key.is_empty() {
             bail!("--attr requires a key before '='");
@@ -542,7 +542,7 @@ fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
 }
 
 /// Accepts an RFC 3339 timestamp or a span relative to now (15m, 2h, 7d).
-fn parse_filter_time(raw: &str, flag: &str) -> Result<i64> {
+pub(crate) fn parse_filter_time(raw: &str, flag: &str) -> Result<i64> {
     let trimmed = raw.trim();
     if looks_like_timestamp(trimmed) {
         return parse_rfc3339(trimmed)

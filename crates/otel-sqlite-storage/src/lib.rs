@@ -45,6 +45,7 @@ pub use migration::{SchemaStatus, inspect_schema, latest_schema_version, version
 pub use permissions::{restrict_permissions, warn_if_world_readable};
 pub use query::{
     AttributeFilter, DEFAULT_LIMIT, LogQuery, LogReader, LogRow, MAX_LIMIT, ReadError, SortOrder,
+    SpanQuery, SpanReader, SpanRow,
 };
 pub use search::{FtsMode, SearchIndexStatus, SearchStatus, inspect_search_index};
 pub use stats::{BatcherStats, StorageHealth, StorageStatsSnapshot};
