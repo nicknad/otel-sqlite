@@ -22,6 +22,13 @@ impl Signal {
             Self::Traces => "traces",
         }
     }
+
+    pub(crate) const fn noun(self) -> &'static str {
+        match self {
+            Self::Logs => "log",
+            Self::Traces => "trace",
+        }
+    }
 }
 
 pub(crate) fn record_loss(signal: Signal, reason: &'static str) {

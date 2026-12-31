@@ -11,7 +11,9 @@ mod grpc;
 mod health;
 pub mod logs;
 pub mod mapping;
+mod service;
 mod shutdown;
+pub mod traces;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -37,9 +39,11 @@ pub use config::{
 };
 pub use error::IngressError;
 pub use grpc::{
-    IngressLogsService, logs_service, serve, serve_with_shutdown, validate_tls_material,
+    IngressLogsService, IngressServices, IngressTracesService, logs_service, serve,
+    serve_with_shutdown, services, traces_service, validate_tls_material,
 };
 pub use logs::LogsIngress;
+pub use traces::TracesIngress;
 
 /// Counting global allocator for instrumented measurement builds.
 ///

@@ -24,6 +24,7 @@ use crate::shutdown::wait_for_halt;
 
 const OVERALL_SERVICE_NAME: &str = "";
 const LOGS_SERVICE_NAME: &str = "opentelemetry.proto.collector.logs.v1.LogsService";
+const TRACES_SERVICE_NAME: &str = "opentelemetry.proto.collector.trace.v1.TraceService";
 
 /// How often the readiness source is polled; bounds how long a dead pipeline
 /// keeps reporting SERVING.
@@ -47,6 +48,9 @@ async fn apply_serving_state(reporter: &HealthReporter, serving: bool) {
         .set_service_status(OVERALL_SERVICE_NAME, status)
         .await;
     reporter.set_service_status(LOGS_SERVICE_NAME, status).await;
+    reporter
+        .set_service_status(TRACES_SERVICE_NAME, status)
+        .await;
 }
 
 /// Spawns the one-second readiness monitor. The task ends when shutdown
@@ -146,12 +150,20 @@ mod tests {
             check(&mut client, LOGS_SERVICE_NAME).await,
             ServingStatus::Serving
         );
+        assert_eq!(
+            check(&mut client, TRACES_SERVICE_NAME).await,
+            ServingStatus::Serving
+        );
 
         flag.store(false, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(1200)).await;
         assert_eq!(check(&mut client, "").await, ServingStatus::NotServing);
         assert_eq!(
             check(&mut client, LOGS_SERVICE_NAME).await,
+            ServingStatus::NotServing
+        );
+        assert_eq!(
+            check(&mut client, TRACES_SERVICE_NAME).await,
             ServingStatus::NotServing
         );
 

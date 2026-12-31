@@ -87,7 +87,7 @@ use otel_sqlite_core::PipelineSample;
 use otel_sqlite_core::storage::{CommitLedger, IngestMessage};
 use otel_sqlite_ingress::{
     AuthError, BearerInterceptor, IngestSender, IngressConfig, IngressError, IngressLogsService,
-    SendTimeoutFailure, ServingCheck, logs_service, serve_with_shutdown,
+    IngressServices, SendTimeoutFailure, ServingCheck, logs_service, serve_with_shutdown, services,
 };
 use otel_sqlite_runtime::{
     HealthSampleSource, MaintenanceConfig, MaintenanceHandle, MaintenanceWorker,
@@ -346,19 +346,36 @@ impl Pipeline {
     /// configured bearer-token file is read when the service is built.
     /// [`Pipeline::serve`] constructs its own equivalent internally.
     pub fn logs_service(&self) -> Result<IngressLogsService, IngressError> {
-        let interceptor = BearerInterceptor::new(
-            self.ingress
-                .auth
-                .as_ref()
-                .map(|auth| auth.token_file.as_path()),
-        )
-        .map_err(|error: AuthError| IngressError::Auth(error.to_string()))?;
+        let interceptor = self.bearer_interceptor()?;
         Ok(logs_service(
             &self.ingress,
             self.ingest.clone(),
             Arc::clone(&self.ledger),
             interceptor,
         ))
+    }
+
+    /// Builds both production OTLP services on one shared ingress core, so
+    /// stream, mapping and admission budgets stay process-wide across logs and
+    /// traces.
+    pub fn services(&self) -> Result<IngressServices, IngressError> {
+        let interceptor = self.bearer_interceptor()?;
+        Ok(services(
+            &self.ingress,
+            self.ingest.clone(),
+            Arc::clone(&self.ledger),
+            interceptor,
+        ))
+    }
+
+    fn bearer_interceptor(&self) -> Result<BearerInterceptor, IngressError> {
+        BearerInterceptor::new(
+            self.ingress
+                .auth
+                .as_ref()
+                .map(|auth| auth.token_file.as_path()),
+        )
+        .map_err(|error: AuthError| IngressError::Auth(error.to_string()))
     }
 
     /// The watchdog's one-shot halt signal, for harnesses that own the

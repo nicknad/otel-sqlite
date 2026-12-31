@@ -41,6 +41,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "traces_ingress_export"
+path = "fuzz_targets/traces_ingress_export.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "core_batcher"
 path = "fuzz_targets/core_batcher.rs"
 test = false
