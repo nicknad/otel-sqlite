@@ -26,12 +26,16 @@
 // Integration tests may assert with unwrap(); production code must not.
 #![allow(clippy::unwrap_used)]
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::TrySendError;
-use otel_sqlite_core::model::{LogRecord, Resource, Severity};
+use otel_sqlite_core::model::{
+    LogRecord, Resource, Severity, SpanEvent, SpanKind, SpanLink, SpanRecord, SpanStatus,
+    StatusCode,
+};
 use otel_sqlite_core::storage::{
-    BatchOrigin, IngestMessage, InsertBatcherConfig, LogChunk, SyncMode, TicketProgress,
+    BatchOrigin, IngestMessage, InsertBatcherConfig, LogChunk, SpanChunk, SyncMode, TicketProgress,
     TicketState,
 };
 use otel_sqlite_storage::{Storage, StorageConfig};
@@ -620,6 +624,229 @@ fn drained_pipeline_reports_no_pending_work() {
 
     drop(sender);
     storage.join().unwrap();
+}
+
+fn traces_chunk(first_seq: i64, count: usize) -> IngestMessage {
+    let records = (0..count)
+        .map(|offset| {
+            let seq = first_seq + offset as i64;
+            let mut span_id = [0u8; 8];
+            span_id[4..].copy_from_slice(&(seq as u32).to_be_bytes());
+            let mut parent_span_id = [0u8; 8];
+            if seq > 0 {
+                parent_span_id[4..].copy_from_slice(&((seq - 1) as u32).to_be_bytes());
+            }
+            SpanRecord {
+                trace_id: [7; 16],
+                span_id,
+                parent_span_id,
+                trace_state: "vendor=abc".to_owned(),
+                flags: 1,
+                name: format!("span-{seq}"),
+                kind: SpanKind::Internal,
+                start_time_unix_nano: seq * 10,
+                end_time_unix_nano: seq * 10 + 5,
+                attributes: vec![("seq", seq).into()],
+                dropped_attributes_count: 0,
+                events: if seq == 0 {
+                    vec![SpanEvent {
+                        time_unix_nano: 3,
+                        name: "cache.miss".to_owned(),
+                        attributes: vec![("layer", 2_i64).into()],
+                        dropped_attributes_count: 0,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                dropped_events_count: 0,
+                links: if seq == 0 {
+                    vec![SpanLink {
+                        trace_id: [8; 16],
+                        span_id: [6; 8],
+                        trace_state: "other=1".to_owned(),
+                        attributes: vec![("rel", "follows").into()],
+                        dropped_attributes_count: 0,
+                        flags: 0,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                dropped_links_count: 0,
+                status: SpanStatus {
+                    message: "ok".to_owned(),
+                    code: StatusCode::Ok,
+                },
+                scope: Arc::default(),
+            }
+        })
+        .collect();
+    IngestMessage::Traces(SpanChunk {
+        origin: BatchOrigin {
+            resource: None,
+            schema_url: "https://example.test/schemas".to_owned(),
+        },
+        records,
+        commit_seq: 0,
+    })
+}
+
+fn traces_chunk_with_service(service: &str, first_seq: i64, count: usize) -> IngestMessage {
+    let mut message = traces_chunk(first_seq, count);
+    if let IngestMessage::Traces(chunk) = &mut message {
+        chunk.origin.resource = Some(Resource::new(vec![
+            ("service.name", service.to_owned()).into(),
+        ]));
+    }
+    message
+}
+
+#[test]
+fn span_pipeline_persists_spans_and_shares_resource_with_logs() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("spans.db");
+
+    let (sender, receiver) = crossbeam_channel::bounded(8);
+    let mut storage = Storage::open(receiver, config(db_path.clone(), 100, 600_000)).unwrap();
+    let ledger = storage.commit_ledger();
+
+    let mut logs = logs_chunk_with_service("checkout", 0, 2);
+    if let IngestMessage::Logs(chunk) = &mut logs {
+        chunk.commit_seq = 1;
+    }
+    let mut traces = traces_chunk_with_service("checkout", 0, 3);
+    if let IngestMessage::Traces(chunk) = &mut traces {
+        chunk.commit_seq = 2;
+    }
+    sender.send(logs).unwrap();
+    sender.send(traces).unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            ledger.watermark().committed_through == 2 && storage.stats().records_written == 5
+        }),
+        "logs and spans must persist and settle their tickets: {:?}",
+        ledger.watermark()
+    );
+
+    drop(sender);
+    storage.join().unwrap();
+
+    let conn = open_readonly(&db_path);
+    assert_eq!(row_count(&conn), 2);
+    let spans: i64 = conn
+        .query_row("SELECT COUNT(*) FROM span", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(spans, 3);
+    let resources: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(resources, 1, "logs and spans share one resource row");
+
+    let (name, kind, status_code, start, events_json, links_json, trace_id): (
+        String,
+        i64,
+        i64,
+        i64,
+        String,
+        String,
+        Vec<u8>,
+    ) = conn
+        .query_row(
+            "SELECT name, kind, status_code, start_time_unix_nano, events_json, links_json, trace_id
+             FROM span ORDER BY id LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ))
+            },
+        )
+        .unwrap();
+    assert_eq!(name, "span-0");
+    assert_eq!(kind, i64::from(SpanKind::Internal as u8));
+    assert_eq!(status_code, i64::from(StatusCode::Ok as u8));
+    assert_eq!(start, 0);
+    assert_eq!(trace_id, vec![7; 16]);
+    assert_eq!(
+        events_json,
+        r#"[{"attributes":{"layer":2},"dropped_attributes_count":0,"name":"cache.miss","time_unix_nano":3}]"#
+    );
+    assert_eq!(
+        links_json,
+        r#"[{"attributes":{"rel":"follows"},"dropped_attributes_count":0,"flags":0,"span_id":"0606060606060606","trace_id":"08080808080808080808080808080808","trace_state":"other=1"}]"#
+    );
+    let scope_service: String = conn
+        .query_row(
+            "SELECT service_name FROM spans WHERE name = 'span-0'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(scope_service, "checkout");
+}
+
+#[test]
+fn span_quarantine_fails_ticket_and_keeps_healthy_spans() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("span-quarantine.db");
+
+    let (sender, receiver) = crossbeam_channel::bounded(8);
+    let mut storage = Storage::open(receiver, config(db_path.clone(), 100, 600_000)).unwrap();
+    let ledger = storage.commit_ledger();
+
+    let trigger = Connection::open(&db_path).unwrap();
+    trigger
+        .execute_batch(
+            "CREATE TRIGGER poison_span BEFORE INSERT ON span
+             WHEN NEW.name = 'poison'
+             BEGIN SELECT RAISE(ABORT, 'poison span'); END;",
+        )
+        .unwrap();
+
+    let mut message = traces_chunk(0, 3);
+    if let IngestMessage::Traces(chunk) = &mut message {
+        chunk.commit_seq = 1;
+        chunk.records[1].name = "poison".to_owned();
+    }
+    sender.send(message).unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+
+    assert!(
+        wait_until(Duration::from_secs(10), || {
+            ledger.state(1)
+                == TicketState::Failed {
+                    progress: TicketProgress {
+                        committed: 2,
+                        dropped: 1,
+                    },
+                }
+                && ledger.watermark().committed_through == 1
+        }),
+        "span ticket must fail only its quarantined span: {:?}",
+        ledger.state(1)
+    );
+    assert_eq!(ledger.watermark().committed_through, 1);
+    assert_eq!(storage.stats().records_written, 2);
+    assert_eq!(storage.stats().quarantined_records, 1);
+
+    drop(sender);
+    storage.join().unwrap();
+    let conn = open_readonly(&db_path);
+    let names: Vec<String> = conn
+        .prepare("SELECT name FROM span ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(names, vec!["span-0", "span-2"]);
 }
 
 /// A chunk split across storage batches must not settle its ticket on the

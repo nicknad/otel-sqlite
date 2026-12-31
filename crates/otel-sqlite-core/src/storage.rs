@@ -49,7 +49,7 @@ pub use batcher::{
 };
 pub use command::{
     BatchOrigin, CheckpointMode, IngestMessage, LogChunk, LogWriteBatch, MaintenanceOperation,
-    RecordSegment, SpanChunk, WriteCommand,
+    RecordSegment, SignalWriteBatch, SpanChunk, SpanWriteBatch, WriteCommand,
 };
 pub use commit::{
     CommitLedger, CommitLedgerClosed, CommitOutcome, TicketAgeStats, TicketProgress, TicketState,

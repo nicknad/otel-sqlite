@@ -2,24 +2,12 @@
 
 use std::collections::BTreeMap;
 
-use otel_sqlite_core::model::{LogRecord, Resource, write_attributes_json_into};
+use otel_sqlite_core::model::{LogRecord, write_attributes_json_into};
 use otel_sqlite_core::storage::LogWriteBatch;
 use rusqlite::{Connection, Statement, params};
 
-use super::InsertScratch;
-use super::identity::resolve_resource;
-use super::non_empty;
+use super::{InsertScratch, SalvageOutcome, non_empty, resolve_batch_resource};
 use crate::error::StorageError;
-
-/// Result of a tolerant insert pass, including which records were dropped for
-/// each durability ticket.
-#[derive(Debug, Default)]
-pub(crate) struct SalvageOutcome {
-    pub(crate) kept: u64,
-    pub(crate) dropped: u64,
-    /// `ticket -> (kept, dropped)` for every ticket touched by the batch.
-    pub(crate) by_ticket: BTreeMap<u64, (u64, u64)>,
-}
 
 const SQL_INSERT_LOG_EVENT: &str = "
 INSERT INTO log_event (
@@ -51,7 +39,7 @@ pub(crate) fn insert_logs(
     if batch.records.is_empty() {
         return Ok(0);
     }
-    resolve_batch_resource(conn, batch, scratch)?;
+    resolve_batch_resource(conn, &batch.origin, scratch)?;
 
     let mut statement = conn.prepare_cached(SQL_INSERT_LOG_EVENT)?;
     let mut written = 0u64;
@@ -76,7 +64,7 @@ pub(crate) fn insert_logs_tolerant(
     if batch.records.is_empty() {
         return Ok(SalvageOutcome::default());
     }
-    resolve_batch_resource(conn, batch, scratch)?;
+    resolve_batch_resource(conn, &batch.origin, scratch)?;
 
     let mut statement = conn.prepare_cached(SQL_INSERT_LOG_EVENT)?;
     let mut written = 0u64;
@@ -116,24 +104,6 @@ pub(crate) fn insert_logs_tolerant(
         dropped,
         by_ticket,
     })
-}
-
-fn resolve_batch_resource(
-    conn: &Connection,
-    batch: &LogWriteBatch,
-    scratch: &mut InsertScratch,
-) -> Result<(), StorageError> {
-    // The present origin is the common case; only synthesize (and clone the
-    // schema URL into) a default resource when the batch has none.
-    if let Some(resource) = &batch.origin.resource {
-        resolve_resource(conn, resource, scratch)
-    } else {
-        let resource = Resource {
-            schema_url: batch.origin.schema_url.clone(),
-            ..Resource::default()
-        };
-        resolve_resource(conn, &resource, scratch)
-    }
 }
 
 fn execute_record(

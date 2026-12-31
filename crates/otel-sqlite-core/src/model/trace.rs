@@ -1,5 +1,8 @@
 use std::sync::Arc;
 
+use serde::Serialize;
+use serde::ser::{SerializeMap, Serializer};
+
 use super::attribute::Attribute;
 use super::scope::{InstrumentationScope, empty_scope};
 
@@ -90,6 +93,73 @@ pub struct SpanLink {
     pub attributes: Vec<Attribute>,
     pub dropped_attributes_count: u32,
     pub flags: u32,
+}
+
+struct CanonicalAttributes<'a>(&'a [Attribute]);
+
+impl Serialize for CanonicalAttributes<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut order: Vec<usize> = (0..self.0.len()).collect();
+        order.sort_unstable_by_key(|&index| (self.0[index].key.as_str(), index));
+        let mut map = serializer.serialize_map(Some(order.len()))?;
+        for (position, &index) in order.iter().enumerate() {
+            let followed_by_same_key = order
+                .get(position + 1)
+                .is_some_and(|&next| self.0[next].key == self.0[index].key);
+            if followed_by_same_key {
+                continue;
+            }
+            let attribute = &self.0[index];
+            map.serialize_entry(&attribute.key, &attribute.value)?;
+        }
+        map.end()
+    }
+}
+
+struct NullableId<'a>(&'a [u8]);
+
+impl Serialize for NullableId<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.iter().all(|byte| *byte == 0) {
+            serializer.serialize_none()
+        } else {
+            serializer.serialize_str(&hex_encode(self.0))
+        }
+    }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+
+    let mut hex = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(hex, "{byte:02x}");
+    }
+    hex
+}
+
+impl Serialize for SpanEvent {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(4))?;
+        map.serialize_entry("attributes", &CanonicalAttributes(&self.attributes))?;
+        map.serialize_entry("dropped_attributes_count", &self.dropped_attributes_count)?;
+        map.serialize_entry("name", &self.name)?;
+        map.serialize_entry("time_unix_nano", &self.time_unix_nano)?;
+        map.end()
+    }
+}
+
+impl Serialize for SpanLink {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(6))?;
+        map.serialize_entry("attributes", &CanonicalAttributes(&self.attributes))?;
+        map.serialize_entry("dropped_attributes_count", &self.dropped_attributes_count)?;
+        map.serialize_entry("flags", &self.flags)?;
+        map.serialize_entry("span_id", &NullableId(&self.span_id))?;
+        map.serialize_entry("trace_id", &NullableId(&self.trace_id))?;
+        map.serialize_entry("trace_state", &self.trace_state)?;
+        map.end()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

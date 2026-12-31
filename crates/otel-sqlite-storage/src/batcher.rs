@@ -30,9 +30,9 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, SendError, Sender};
-use otel_sqlite_core::model::LogRecord;
+use otel_sqlite_core::model::{LogRecord, SpanRecord};
 use otel_sqlite_core::storage::{
-    CommitLedger, IngestMessage, InsertBatcherConfig, LogWriteBatch, WriteCommand,
+    CommitLedger, IngestMessage, InsertBatcherConfig, LogWriteBatch, SpanWriteBatch, WriteCommand,
 };
 
 use crate::close_ledger_on_drop;
@@ -77,6 +77,7 @@ pub(crate) fn run(
     // alive and therefore owns the close at its own exit.
     let close_ledger = close_ledger_on_drop(ledger);
     let mut logs = OriginBuffers::<LogRecord>::new(config);
+    let mut spans = OriginBuffers::<SpanRecord>::new(config);
 
     let fault_after = fault::armed_after(fault::BATCHER_AFTER_N);
     let mut events_processed = 0u64;
@@ -98,10 +99,14 @@ pub(crate) fn run(
             );
             break;
         }
-        stats.observe_buffered(logs.buffered());
+        stats.observe_buffered(logs.buffered() + spans.buffered());
         stats.observe_ingest_queue(input.len());
 
-        let event = match logs.deadline() {
+        let deadline = match (logs.deadline(), spans.deadline()) {
+            (Some(left), Some(right)) => Some(left.min(right)),
+            (left, right) => left.or(right),
+        };
+        let event = match deadline {
             Some(deadline) => {
                 match input.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
                     Ok(message) => Event::Message(message),
@@ -123,33 +128,42 @@ pub(crate) fn run(
                 }
                 stats.chunks_ingested.fetch_add(1, Ordering::Relaxed);
                 stats.mark_progress();
-                // Chunk sizes are recorded at the ingress boundary
-                // (`ingress_batch_size`); recording them here too would
-                // double-count every chunk.
-
                 for submission in logs.push(chunk.origin, chunk.records, chunk.commit_seq) {
                     alive &= submit_log_batch(&commands, submission, stats);
                 }
             }
+            Event::Message(IngestMessage::Traces(chunk)) => {
+                if chunk.is_empty() {
+                    ledger.void(chunk.commit_seq);
+                    continue;
+                }
+                stats.chunks_ingested.fetch_add(1, Ordering::Relaxed);
+                stats.mark_progress();
+                for submission in spans.push(chunk.origin, chunk.records, chunk.commit_seq) {
+                    alive &= submit_span_batch(&commands, submission, stats);
+                }
+            }
             Event::Message(IngestMessage::Flush) => {
-                // Barrier semantics: hand over the partial batches first so
-                // everything ingested before this point is persisted before
-                // the barrier reaches the writer.
-                flush_buffers(&mut logs, &commands, stats, &mut alive);
+                flush_buffers(&mut logs, &mut spans, &commands, stats, &mut alive);
                 if alive {
                     alive = submit(&commands, WriteCommand::Flush, stats);
                 }
             }
             Event::Timer => {
                 let now = Instant::now();
-                let expired = logs.flush_expired(now);
-                if !expired.is_empty() {
+                let expired_logs = logs.flush_expired(now);
+                let expired_spans = spans.flush_expired(now);
+                let expired_batches = expired_logs.len() + expired_spans.len();
+                if expired_batches > 0 {
                     stats
                         .timer_flushes
-                        .fetch_add(expired.len() as u64, Ordering::Relaxed);
+                        .fetch_add(expired_batches as u64, Ordering::Relaxed);
                 }
-                for submission in expired {
+                for submission in expired_logs {
                     alive &= submit_log_batch(&commands, submission, stats);
+                }
+                for submission in expired_spans {
+                    alive &= submit_span_batch(&commands, submission, stats);
                 }
             }
             Event::Disconnected => break,
@@ -157,15 +171,12 @@ pub(crate) fn run(
     }
 
     if alive {
-        // Input closed: flush every partial batch so no buffered record is
-        // lost, then close the command queue so the writer can drain and exit.
-        flush_buffers(&mut logs, &commands, stats, &mut alive);
+        flush_buffers(&mut logs, &mut spans, &commands, stats, &mut alive);
     }
     if alive {
-        // The writer is still draining and closes the ledger itself at exit.
         DropGuard::dismiss(close_ledger);
     } else {
-        let abandoned = logs.buffered() as u64;
+        let abandoned = (logs.buffered() + spans.buffered()) as u64;
         if abandoned > 0 {
             stats
                 .dropped_records
@@ -188,15 +199,20 @@ pub(crate) fn run(
 /// barriers and shutdown loses nothing.
 fn flush_buffers(
     logs: &mut OriginBuffers<LogRecord>,
+    spans: &mut OriginBuffers<SpanRecord>,
     commands: &Sender<WriteCommand>,
     stats: &BatcherStats,
     alive: &mut bool,
 ) {
-    if logs.buffered() == 0 {
-        return;
+    if logs.buffered() > 0 {
+        for submission in logs.flush_all() {
+            *alive &= submit_log_batch(commands, submission, stats);
+        }
     }
-    for submission in logs.flush_all() {
-        *alive &= submit_log_batch(commands, submission, stats);
+    if spans.buffered() > 0 {
+        for submission in spans.flush_all() {
+            *alive &= submit_span_batch(commands, submission, stats);
+        }
     }
 }
 
@@ -215,6 +231,22 @@ fn submit(commands: &Sender<WriteCommand>, command: WriteCommand, stats: &Batche
     }
 }
 
+fn emit_submission(
+    commands: &Sender<WriteCommand>,
+    command: WriteCommand,
+    signal: &'static str,
+    stats: &BatcherStats,
+) -> bool {
+    let submitted = submit(commands, command, stats);
+    if submitted {
+        stats.batches_emitted.fetch_add(1, Ordering::Relaxed);
+        stats.mark_progress();
+        ::metrics::counter!("insert_batcher_batches_emitted_total", "signal" => signal)
+            .increment(1);
+    }
+    submitted
+}
+
 fn submit_log_batch(
     commands: &Sender<WriteCommand>,
     submission: Submission<LogRecord>,
@@ -225,14 +257,20 @@ fn submit_log_batch(
         submission.records,
         submission.segments,
     ));
-    let submitted = submit(commands, command, stats);
-    if submitted {
-        stats.batches_emitted.fetch_add(1, Ordering::Relaxed);
-        stats.mark_progress();
-        ::metrics::counter!("insert_batcher_batches_emitted_total", "signal" => "logs")
-            .increment(1);
-    }
-    submitted
+    emit_submission(commands, command, "logs", stats)
+}
+
+fn submit_span_batch(
+    commands: &Sender<WriteCommand>,
+    submission: Submission<SpanRecord>,
+    stats: &BatcherStats,
+) -> bool {
+    let command = WriteCommand::InsertSpans(SpanWriteBatch::new(
+        submission.origin,
+        submission.records,
+        submission.segments,
+    ));
+    emit_submission(commands, command, "traces", stats)
 }
 
 #[cfg(test)]

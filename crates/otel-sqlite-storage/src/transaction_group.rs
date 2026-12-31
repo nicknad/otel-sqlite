@@ -14,7 +14,7 @@
 
 use std::time::{Duration, Instant};
 
-use otel_sqlite_core::storage::{CommitLedger, LogWriteBatch, WriteCommand};
+use otel_sqlite_core::storage::{CommitLedger, LogWriteBatch, SpanWriteBatch, WriteCommand};
 use rusqlite::Connection;
 use std::sync::atomic::Ordering;
 
@@ -23,16 +23,67 @@ use crate::command::InsertScratch;
 use crate::error::{FailureClass, StorageError};
 use crate::stats::WriterStats;
 
+/// One insert batch of either signal that may join a group transaction.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum InsertBatch {
+    Logs(LogWriteBatch),
+    Spans(SpanWriteBatch),
+}
+
+impl InsertBatch {
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Logs(batch) => batch.records.len(),
+            Self::Spans(batch) => batch.records.len(),
+        }
+    }
+
+    pub(crate) const fn kind(&self) -> &'static str {
+        match self {
+            Self::Logs(_) => "insert_logs",
+            Self::Spans(_) => "insert_spans",
+        }
+    }
+
+    pub(crate) const fn signal(&self) -> &'static str {
+        match self {
+            Self::Logs(_) => "logs",
+            Self::Spans(_) => "spans",
+        }
+    }
+
+    pub(crate) fn segments(&self) -> &[otel_sqlite_core::storage::RecordSegment] {
+        match self {
+            Self::Logs(batch) => batch.segments(),
+            Self::Spans(batch) => batch.segments(),
+        }
+    }
+
+    pub(crate) fn commit_seqs(&self) -> Vec<u64> {
+        match self {
+            Self::Logs(batch) => batch.commit_seqs(),
+            Self::Spans(batch) => batch.commit_seqs(),
+        }
+    }
+
+    pub(crate) fn into_command(self) -> WriteCommand {
+        match self {
+            Self::Logs(batch) => WriteCommand::InsertLogs(batch),
+            Self::Spans(batch) => WriteCommand::InsertSpans(batch),
+        }
+    }
+}
+
 /// Consecutive insert commands the writer may commit atomically.
 pub(crate) struct InsertGroup {
     budget: usize,
-    batches: Vec<LogWriteBatch>,
+    batches: Vec<InsertBatch>,
     records: usize,
 }
 
 /// One pull result while a group is assembled.
 pub(crate) enum Pull {
-    Insert(LogWriteBatch),
+    Insert(InsertBatch),
     Boundary(WriteCommand),
     Empty,
     Disconnected,
@@ -95,7 +146,7 @@ impl InsertGroup {
     /// Starts a group from the command that triggered collection. The first
     /// batch is accepted unconditionally so one oversized command always makes
     /// progress.
-    pub(crate) fn with_first(budget: usize, first: LogWriteBatch) -> Self {
+    pub(crate) fn with_first(budget: usize, first: InsertBatch) -> Self {
         let mut group = Self::new(budget);
         group.push(first);
         group
@@ -104,22 +155,20 @@ impl InsertGroup {
     /// Accepts the next batch unless it would exceed the budget; the rejected
     /// batch is returned to the writer's lookahead slot.
     #[allow(clippy::result_large_err)]
-    pub(crate) fn try_push(&mut self, batch: LogWriteBatch) -> Result<(), LogWriteBatch> {
-        if !self.batches.is_empty()
-            && self.records.saturating_add(batch.records.len()) > self.budget
-        {
+    pub(crate) fn try_push(&mut self, batch: InsertBatch) -> Result<(), InsertBatch> {
+        if !self.batches.is_empty() && self.records.saturating_add(batch.len()) > self.budget {
             return Err(batch);
         }
         self.push(batch);
         Ok(())
     }
 
-    fn push(&mut self, batch: LogWriteBatch) {
+    fn push(&mut self, batch: InsertBatch) {
         debug_assert!(
-            !batch.records.is_empty(),
+            batch.len() > 0,
             "the insert batcher never emits empty batches"
         );
-        self.records = self.records.saturating_add(batch.records.len());
+        self.records = self.records.saturating_add(batch.len());
         self.batches.push(batch);
     }
 
@@ -135,7 +184,7 @@ impl InsertGroup {
         self.batches.len()
     }
 
-    pub(crate) fn iter(&self) -> impl Iterator<Item = &LogWriteBatch> {
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &InsertBatch> {
         self.batches.iter()
     }
 }
@@ -151,7 +200,7 @@ impl InsertGroup {
 /// a queue disconnect all close the group early — a barrier never waits, and
 /// neither does a shutdown drain.
 pub(crate) fn collect_group(
-    first: LogWriteBatch,
+    first: InsertBatch,
     budget: usize,
     linger: LingerWindow,
     mut pull: impl FnMut(PullMode) -> Pull,
@@ -181,7 +230,7 @@ pub(crate) fn collect_group(
             Pull::Insert(batch) => {
                 live = true;
                 if let Err(batch) = group.try_push(batch) {
-                    boundary = Some(WriteCommand::InsertLogs(batch));
+                    boundary = Some(batch.into_command());
                 }
             }
             Pull::Boundary(command) => boundary = Some(command),
@@ -204,11 +253,11 @@ pub(crate) fn persist_group(
     group: &InsertGroup,
     scratch: &mut InsertScratch,
 ) -> Result<(), StorageError> {
-    let outcome = run_with_retries(stats, "logs group", || {
+    let outcome = run_with_retries(stats, "insert group", || {
         commit_transaction(conn, stats, |tx| {
             let mut written = 0u64;
             for batch in group.iter() {
-                written += command::insert_logs(tx, batch, scratch)?;
+                written += persist_batch_strict(tx, batch, scratch)?;
             }
             Ok(((), CommitReport::written(written)))
         })
@@ -237,49 +286,71 @@ pub(crate) fn persist_group(
 /// Persists one write batch with the strict-then-salvage policy and settles
 /// its tickets after the commit. This is the pre-grouping insert path, reused
 /// by the grouped poison fallback.
+fn persist_batch_strict(
+    conn: &Connection,
+    batch: &InsertBatch,
+    scratch: &mut InsertScratch,
+) -> Result<u64, StorageError> {
+    match batch {
+        InsertBatch::Logs(batch) => command::insert_logs(conn, batch, scratch),
+        InsertBatch::Spans(batch) => command::insert_spans(conn, batch, scratch),
+    }
+}
+
+fn persist_batch_tolerant(
+    conn: &Connection,
+    batch: &InsertBatch,
+    scratch: &mut InsertScratch,
+) -> Result<command::SalvageOutcome, StorageError> {
+    match batch {
+        InsertBatch::Logs(batch) => command::insert_logs_tolerant(conn, batch, scratch),
+        InsertBatch::Spans(batch) => command::insert_spans_tolerant(conn, batch, scratch),
+    }
+}
+
 pub(crate) fn persist_one(
     conn: &mut Connection,
     stats: &WriterStats,
     ledger: &CommitLedger,
-    batch: &LogWriteBatch,
+    batch: &InsertBatch,
     scratch: &mut InsertScratch,
 ) -> Result<(), StorageError> {
-    let strict = run_with_retries(stats, "logs", || {
+    let strict = run_with_retries(stats, batch.signal(), || {
         commit_transaction(conn, stats, |tx| {
-            let written = command::insert_logs(tx, batch, scratch)?;
+            let written = persist_batch_strict(tx, batch, scratch)?;
             Ok(((), CommitReport::written(written)))
         })
     });
     match strict {
         Ok(()) => {
-            settle_log_batch(ledger, batch, None);
+            settle_batch(ledger, batch, None);
             Ok(())
         }
         Err((cause, FailureClass::Poison)) => {
             tracing::warn!(
-                signal = "logs",
+                signal = batch.signal(),
                 %cause,
                 "poisonous batch rejected by sqlite; attempting salvage pass"
             );
             // Salvage is exceptional, so it gets its own scratch, created only
             // if the strict pass actually needs a second chance.
             let mut salvage_scratch = InsertScratch::new();
-            let outcome = run_with_retries(stats, "logs salvage", || {
+            let outcome = run_with_retries(stats, batch.signal(), || {
                 commit_transaction(conn, stats, |tx| {
-                    let outcome = command::insert_logs_tolerant(tx, batch, &mut salvage_scratch)?;
+                    let outcome = persist_batch_tolerant(tx, batch, &mut salvage_scratch)?;
                     let report = CommitReport::salvage(&outcome);
                     Ok((outcome, report))
                 })
             })
             .map_err(|(error, _)| error)?;
             tracing::warn!(
-                signal = "logs",
+                signal = batch.signal(),
                 kept = outcome.kept,
                 dropped = outcome.dropped,
                 cause = %cause,
                 "salvage pass complete: healthy rows committed, poisonous rows quarantined"
             );
-            settle_log_batch(ledger, batch, Some(outcome));
+            settle_batch(ledger, batch, Some(outcome));
             Ok(())
         }
         Err((error, _)) => Err(error),
@@ -289,7 +360,7 @@ pub(crate) fn persist_one(
 /// Settles every batch of a successfully committed group in queue order.
 fn settle_group(ledger: &CommitLedger, group: &InsertGroup) {
     for batch in group.iter() {
-        settle_log_batch(ledger, batch, None);
+        settle_batch(ledger, batch, None);
     }
 }
 
@@ -434,9 +505,9 @@ fn record_failure(stats: &WriterStats, error: &StorageError) {
 /// A ticket settles only when the batch contains its final segment. Records
 /// written by an earlier segment are reported as progress, so a close midway
 /// through a split chunk can still tell the handler how much is durable.
-fn settle_log_batch(
+fn settle_batch(
     ledger: &CommitLedger,
-    batch: &LogWriteBatch,
+    batch: &InsertBatch,
     salvage: Option<command::SalvageOutcome>,
 ) {
     match salvage {
@@ -478,12 +549,12 @@ mod tests {
     use super::*;
     use otel_sqlite_core::model::LogRecord;
     use otel_sqlite_core::storage::{
-        BatchOrigin, RecordSegment, SyncMode, TicketState, WriteBatch,
+        BatchOrigin, RecordSegment, SpanWriteBatch, SyncMode, TicketState, WriteBatch,
     };
     use std::collections::VecDeque;
 
-    fn batch_with_ticket(records: usize, ticket: u64) -> LogWriteBatch {
-        LogWriteBatch::new(
+    fn batch_with_ticket(records: usize, ticket: u64) -> InsertBatch {
+        InsertBatch::Logs(LogWriteBatch::new(
             BatchOrigin::default(),
             WriteBatch::from_vec((0..records).map(|_| LogRecord::default()).collect()),
             vec![RecordSegment {
@@ -491,15 +562,15 @@ mod tests {
                 records,
                 complete: true,
             }],
-        )
+        ))
     }
 
-    fn batch(records: usize) -> LogWriteBatch {
+    fn batch(records: usize) -> InsertBatch {
         batch_with_ticket(records, 1)
     }
 
-    fn ticket_batch(bodies: &[&str], ticket: u64) -> LogWriteBatch {
-        LogWriteBatch::new(
+    fn ticket_batch(bodies: &[&str], ticket: u64) -> InsertBatch {
+        InsertBatch::Logs(LogWriteBatch::new(
             BatchOrigin::default(),
             WriteBatch::from_vec(
                 bodies
@@ -515,7 +586,7 @@ mod tests {
                 records: bodies.len(),
                 complete: true,
             }],
-        )
+        ))
     }
 
     #[test]
@@ -524,7 +595,7 @@ mod tests {
         group.try_push(batch(4)).expect("first batch");
         group.try_push(batch(5)).expect("fits exactly");
         let overflow = group.try_push(batch(2)).expect_err("over budget");
-        assert_eq!(overflow.records.len(), 2);
+        assert_eq!(overflow.len(), 2);
         assert_eq!(group.records(), 9);
         assert_eq!(group.len(), 2);
     }
@@ -770,6 +841,72 @@ mod tests {
             2,
             "both tickets settle after the shared commit"
         );
+    }
+
+    #[test]
+    fn mixed_log_and_span_batches_share_one_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("group-mixed.db");
+        let mut conn = crate::sqlite::open(&path, SyncMode::default()).expect("open database");
+        crate::migration::migrate(&mut conn).expect("migrate");
+
+        let stats = WriterStats::new();
+        let ledger = CommitLedger::new();
+        let mut group = InsertGroup::new(100);
+        group
+            .try_push(InsertBatch::Logs(LogWriteBatch::new(
+                BatchOrigin::default(),
+                WriteBatch::from_vec(vec![LogRecord::default(), LogRecord::default()]),
+                vec![RecordSegment {
+                    commit_seq: 1,
+                    records: 2,
+                    complete: true,
+                }],
+            )))
+            .expect("log batch fits");
+        group
+            .try_push(InsertBatch::Spans(SpanWriteBatch::new(
+                BatchOrigin::default(),
+                WriteBatch::from_vec(vec![
+                    otel_sqlite_core::model::SpanRecord::default(),
+                    otel_sqlite_core::model::SpanRecord::default(),
+                    otel_sqlite_core::model::SpanRecord::default(),
+                ]),
+                vec![RecordSegment {
+                    commit_seq: 2,
+                    records: 3,
+                    complete: true,
+                }],
+            )))
+            .expect("span batch fits");
+
+        persist_group(
+            &mut conn,
+            &stats,
+            &ledger,
+            &group,
+            &mut InsertScratch::new(),
+        )
+        .expect("mixed group commits");
+
+        assert_eq!(
+            stats.transactions_committed.load(Ordering::Relaxed),
+            1,
+            "logs and spans share the group transaction"
+        );
+        assert_eq!(stats.records_written.load(Ordering::Relaxed), 5);
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM log_event", [], |row| row
+                .get::<_, i64>(0))
+                .expect("count logs"),
+            2
+        );
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM span", [], |row| row.get::<_, i64>(0))
+                .expect("count spans"),
+            3
+        );
+        assert_eq!(ledger.watermark().committed_through, 2);
     }
 
     #[test]

@@ -142,4 +142,52 @@ mod tests {
         assert!(record.has_span());
         assert!(record.has_parent_span());
     }
+
+    #[test]
+    fn span_events_and_links_serialize_to_canonical_json() {
+        let event = SpanEvent {
+            time_unix_nano: 150,
+            name: "cache.miss".to_owned(),
+            attributes: vec![
+                ("z", 1_i64).into(),
+                ("a", "x".to_owned()).into(),
+                ("z", 2_i64).into(),
+            ],
+            dropped_attributes_count: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&event).expect("event serializes"),
+            r#"{"attributes":{"a":"x","z":2},"dropped_attributes_count":1,"name":"cache.miss","time_unix_nano":150}"#
+        );
+
+        let valid_link = SpanLink {
+            trace_id: [0xab; 16],
+            span_id: [0xcd; 8],
+            trace_state: "v=1".to_owned(),
+            attributes: vec![("rel", "follows").into()],
+            dropped_attributes_count: 2,
+            flags: 1,
+        };
+        assert_eq!(
+            serde_json::to_string(&valid_link).expect("link serializes"),
+            format!(
+                r#"{{"attributes":{{"rel":"follows"}},"dropped_attributes_count":2,"flags":1,"span_id":"{}","trace_id":"{}","trace_state":"v=1"}}"#,
+                "cd".repeat(8),
+                "ab".repeat(16)
+            )
+        );
+
+        let empty_link = SpanLink {
+            trace_id: [0; 16],
+            span_id: [0; 8],
+            trace_state: String::new(),
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+            flags: 0,
+        };
+        assert_eq!(
+            serde_json::to_string(&empty_link).expect("link serializes"),
+            r#"{"attributes":{},"dropped_attributes_count":0,"flags":0,"span_id":null,"trace_id":null,"trace_state":""}"#
+        );
+    }
 }

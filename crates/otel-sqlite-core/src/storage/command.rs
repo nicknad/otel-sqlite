@@ -59,17 +59,20 @@ impl SpanChunk {
 /// Input side of the ingestion pipeline: one item on the FIFO stream between
 /// ingress and the storage-owned insert batcher.
 ///
-/// Most items are payloads — mapped records (`LogChunk`) that the batcher
-/// absorbs into sized [`WriteBatch`]es; their boundaries are *not* SQLite
-/// transaction boundaries. The remaining item is the `Flush` barrier, an
-/// instruction the batcher executes in stream order. Both kinds must share one
-/// stream because a barrier derives its ordering guarantee from interleaving
-/// with the payloads it brackets. Maintenance and checkpoint commands reach
-/// the writer directly through its producer handle, not this channel.
+/// Most items are payloads — mapped records (`LogChunk` or `SpanChunk`) that
+/// the batcher absorbs into sized [`WriteBatch`]es; their boundaries are *not*
+/// SQLite transaction boundaries. The remaining item is the `Flush` barrier,
+/// an instruction the batcher executes in stream order. Both kinds must share
+/// one stream because a barrier derives its ordering guarantee from
+/// interleaving with the payloads it brackets. Maintenance and checkpoint
+/// commands reach the writer directly through its producer handle, not this
+/// channel.
 #[derive(Debug)]
 pub enum IngestMessage {
     /// Mapped log records plus their origin; a payload for the batcher.
     Logs(LogChunk),
+    /// Mapped spans plus their origin; a payload for the batcher.
+    Traces(SpanChunk),
     /// Order barrier: the batcher first flushes its partial buffers, then
     /// forwards this, so everything ingested before it reaches SQLite before
     /// anything ingested afterwards is observed.
@@ -82,6 +85,7 @@ impl IngestMessage {
     pub fn set_commit_seq(&mut self, commit_seq: u64) {
         match self {
             Self::Logs(chunk) => chunk.commit_seq = commit_seq,
+            Self::Traces(chunk) => chunk.commit_seq = commit_seq,
             Self::Flush => {}
         }
     }
@@ -90,6 +94,7 @@ impl IngestMessage {
     pub const fn commit_seq(&self) -> Option<u64> {
         match self {
             Self::Logs(chunk) => Some(chunk.commit_seq),
+            Self::Traces(chunk) => Some(chunk.commit_seq),
             Self::Flush => None,
         }
     }
@@ -98,6 +103,7 @@ impl IngestMessage {
     pub fn record_count(&self) -> usize {
         match self {
             Self::Logs(chunk) => chunk.records.len(),
+            Self::Traces(chunk) => chunk.records.len(),
             Self::Flush => 0,
         }
     }
@@ -115,7 +121,7 @@ pub struct RecordSegment {
     pub complete: bool,
 }
 
-/// A storage-ready batch of log records with its origin.
+/// A storage-ready batch of records of one signal with its origin.
 ///
 /// `segments` partitions `records` in order and says which durability ticket
 /// each run belongs to; only a segment with `complete = true` may settle its
@@ -124,21 +130,17 @@ pub struct RecordSegment {
 /// released for records still buffered. The segments are the single source of
 /// truth: the ticket set is derived from them, never stored separately.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LogWriteBatch {
+pub struct SignalWriteBatch<T> {
     pub origin: BatchOrigin,
-    pub records: WriteBatch<LogRecord>,
+    pub records: WriteBatch<T>,
     segments: Vec<RecordSegment>,
 }
 
-impl LogWriteBatch {
+impl<T> SignalWriteBatch<T> {
     /// Builds a batch and checks that the segments partition its records
     /// exactly. A mismatch would misattribute durability tickets, so it is a
     /// programming error rather than a recoverable state.
-    pub fn new(
-        origin: BatchOrigin,
-        records: WriteBatch<LogRecord>,
-        segments: Vec<RecordSegment>,
-    ) -> Self {
+    pub fn new(origin: BatchOrigin, records: WriteBatch<T>, segments: Vec<RecordSegment>) -> Self {
         let covered: usize = segments.iter().map(|segment| segment.records).sum();
         assert_eq!(
             covered,
@@ -156,7 +158,7 @@ impl LogWriteBatch {
         }
     }
 
-    /// Ordered ticket partition of [`LogWriteBatch::records`].
+    /// Ordered ticket partition of [`SignalWriteBatch::records`].
     pub fn segments(&self) -> &[RecordSegment] {
         &self.segments
     }
@@ -175,12 +177,16 @@ impl LogWriteBatch {
     }
 }
 
+pub type LogWriteBatch = SignalWriteBatch<LogRecord>;
+pub type SpanWriteBatch = SignalWriteBatch<SpanRecord>;
+
 /// Commands consumed by the single SQLite writer. Insert variants carry fully
 /// formed storage batches produced by the insert batcher; the writer may
 /// commit consecutive insert commands together in one transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteCommand {
     InsertLogs(LogWriteBatch),
+    InsertSpans(SpanWriteBatch),
     Flush,
     Maintenance(MaintenanceOperation),
 }
@@ -190,6 +196,7 @@ impl WriteCommand {
     pub fn record_count(&self) -> usize {
         match self {
             Self::InsertLogs(batch) => batch.records.len(),
+            Self::InsertSpans(batch) => batch.records.len(),
             _ => 0,
         }
     }
@@ -197,6 +204,7 @@ impl WriteCommand {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::InsertLogs(_) => "insert_logs",
+            Self::InsertSpans(_) => "insert_spans",
             Self::Flush => "flush",
             Self::Maintenance(operation) => operation.as_str(),
         }
@@ -348,6 +356,20 @@ mod tests {
             WriteCommand::InsertLogs(sample_log_write(3)).record_count(),
             3
         );
+        let spans = WriteCommand::InsertSpans(SpanWriteBatch::new(
+            BatchOrigin::default(),
+            WriteBatch::from_vec(vec![
+                crate::model::SpanRecord::default(),
+                crate::model::SpanRecord::default(),
+            ]),
+            vec![RecordSegment {
+                commit_seq: 3,
+                records: 2,
+                complete: true,
+            }],
+        ));
+        assert_eq!(spans.kind(), "insert_spans");
+        assert_eq!(spans.record_count(), 2);
     }
 
     #[test]
@@ -429,6 +451,16 @@ mod tests {
         let mut flush = IngestMessage::Flush;
         flush.set_commit_seq(11);
         assert_eq!(flush.commit_seq(), None);
+
+        let mut traces = IngestMessage::Traces(SpanChunk {
+            origin: BatchOrigin::default(),
+            records: vec![crate::model::SpanRecord::default()],
+            commit_seq: 0,
+        });
+        assert_eq!(traces.commit_seq(), Some(0));
+        assert_eq!(traces.record_count(), 1);
+        traces.set_commit_seq(9);
+        assert_eq!(traces.commit_seq(), Some(9));
     }
 
     #[test]
