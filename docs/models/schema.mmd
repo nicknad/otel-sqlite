@@ -1,15 +1,17 @@
 %% GENERATED FILE - do not edit by hand. Pure Mermaid: render with any
 %% Mermaid viewer or a `mermaid` fenced block.
-%% Source: the schema of a database migrated through 006 (see migrations/*.sql replay order).
+%% Source: the schema of a database migrated through 007 (see migrations/*.sql replay order).
 %% Regenerate: UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-storage --test schema_diagram
 %% Signal scope: logs only; migration 005 dropped every metric table.
 %% `logs` is a view, `logs_fts` a contentless FTS5 index kept in sync by triggers;
 %% both are dashed because neither owns storage of its own.
 %% `schema_migrations` is the migration ledger, not log data.
 erDiagram
-    log_event ||..o{ logs : "read-side projection of log_event + log_resource"
+    log_event ||..o{ logs : "read-side projection of log_event + resource"
     log_event ||..o{ logs_fts : "rowid = log_event.id, maintained by AFTER INSERT/DELETE triggers"
-    log_resource ||--o{ log_event : "resource_id (on delete CASCADE)"
+    resource ||--o{ log_event : "resource_id (on delete CASCADE)"
+    resource ||--o{ span : "resource_id (on delete CASCADE)"
+    span ||..o{ spans : "read-side projection of span + resource"
     log_event {
         INTEGER id PK
         TEXT resource_id "not null"
@@ -28,14 +30,6 @@ erDiagram
         TEXT attributes_json "not null; default '{}'"
         TEXT scope_attributes_json "not null; default '{}'"
         TEXT scope_schema_url
-    }
-    log_resource {
-        TEXT id PK
-        TEXT service_name "not null"
-        TEXT host_name
-        TEXT schema_url
-        TEXT attributes_json "not null; default '{}'"
-        TEXT created_at "not null; default CURRENT_TIMESTAMP"
     }
     logs {
         INTEGER id
@@ -64,6 +58,14 @@ erDiagram
         ANY body
     }
     %% logs_fts is a virtual table
+    resource {
+        TEXT id PK
+        TEXT service_name "not null"
+        TEXT host_name
+        TEXT schema_url
+        TEXT attributes_json "not null; default '{}'"
+        TEXT created_at "not null; default CURRENT_TIMESTAMP"
+    }
     schema_migrations {
         TEXT version PK
         TEXT applied_at "not null; default CURRENT_TIMESTAMP"
@@ -77,5 +79,59 @@ erDiagram
         INTEGER rebuild_until
         TEXT updated_at "not null; default CURRENT_TIMESTAMP"
     }
-    %% indexes: idx_log_event_resource_timestamp(log_event: resource_id, timestamp_ns); idx_log_event_timestamp(log_event: timestamp_ns); idx_log_event_trace_timestamp(log_event: timestamp_ns, trace_id); idx_log_resource_service(log_resource: service_name)
+    span {
+        INTEGER id PK
+        TEXT resource_id "not null"
+        BLOB trace_id
+        BLOB span_id
+        BLOB parent_span_id
+        TEXT trace_state
+        INTEGER flags "not null; default 0"
+        TEXT name
+        INTEGER kind "not null; default 0"
+        INTEGER start_time_unix_nano "not null"
+        INTEGER end_time_unix_nano "not null"
+        INTEGER status_code "not null; default 0"
+        TEXT status_message
+        TEXT attributes_json "not null; default '{}'"
+        INTEGER dropped_attributes_count "not null; default 0"
+        TEXT events_json "not null; default '[]'"
+        INTEGER dropped_events_count "not null; default 0"
+        TEXT links_json "not null; default '[]'"
+        INTEGER dropped_links_count "not null; default 0"
+        TEXT scope_name
+        TEXT scope_version
+        TEXT scope_attributes_json "not null; default '{}'"
+        TEXT scope_schema_url
+    }
+    spans {
+        INTEGER id
+        TEXT resource_id
+        BLOB trace_id
+        BLOB span_id
+        BLOB parent_span_id
+        TEXT trace_state
+        INTEGER flags
+        TEXT name
+        INTEGER kind
+        INTEGER start_time_unix_nano
+        INTEGER end_time_unix_nano
+        INTEGER status_code
+        TEXT status_message
+        TEXT attributes_json
+        INTEGER dropped_attributes_count
+        TEXT events_json
+        INTEGER dropped_events_count
+        TEXT links_json
+        INTEGER dropped_links_count
+        TEXT scope_name
+        TEXT scope_version
+        TEXT scope_attributes_json
+        TEXT scope_schema_url
+        TEXT service_name
+        TEXT host_name
+        TEXT resource_schema_url
+    }
+    %% spans is a view
+    %% indexes: idx_log_event_resource_timestamp(log_event: resource_id, timestamp_ns); idx_log_event_timestamp(log_event: timestamp_ns); idx_log_event_trace_timestamp(log_event: timestamp_ns, trace_id); idx_resource_service(resource: service_name); idx_span_resource_start(span: resource_id, start_time_unix_nano); idx_span_start_time(span: start_time_unix_nano); idx_span_trace_start(span: start_time_unix_nano, trace_id)
     %% triggers: logs_fts_ad; logs_fts_ai

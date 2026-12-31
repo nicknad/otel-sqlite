@@ -112,8 +112,7 @@ fn writes_logs_deduplicates_resources() -> Result<(), Box<dyn std::error::Error>
 
     let conn = Connection::open(&db_path)?;
     let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))?;
-    let resource_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM log_resource", [], |r| r.get(0))?;
+    let resource_count: i64 = conn.query_row("SELECT COUNT(*) FROM resource", [], |r| r.get(0))?;
     let service: String = conn.query_row(
         "SELECT service_name FROM logs WHERE body = 'payment failed'",
         [],
@@ -565,12 +564,12 @@ fn retention_prunes_logs_collects_orphans_and_leaves_no_fts_ghosts()
     );
     // Dimension GC: the pruned event's resource is fully orphaned.
     assert_eq!(
-        scalar("SELECT COUNT(*) FROM log_resource"),
+        scalar("SELECT COUNT(*) FROM resource"),
         1,
         "the resource of the pruned event must be collected"
     );
     let surviving_service: String =
-        conn.query_row("SELECT service_name FROM log_resource", [], |r| r.get(0))?;
+        conn.query_row("SELECT service_name FROM resource", [], |r| r.get(0))?;
     assert_eq!(surviving_service, "svc-live");
 
     // Search returns no ghosts of the pruned event, and the fresh one stays
@@ -727,11 +726,10 @@ fn resource_less_group_keeps_its_schema_url() -> Result<(), Box<dyn std::error::
     storage.join()?;
 
     let conn = Connection::open(&db_path)?;
-    let (service_name, schema_url): (String, Option<String>) = conn.query_row(
-        "SELECT service_name, schema_url FROM log_resource",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (service_name, schema_url): (String, Option<String>) =
+        conn.query_row("SELECT service_name, schema_url FROM resource", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     assert_eq!(service_name, "");
     assert_eq!(
         schema_url.as_deref(),

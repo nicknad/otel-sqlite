@@ -246,7 +246,13 @@ fn relationships(conn: &Connection, entities: &[Entity]) -> Vec<Relationship> {
     relationships.push(Relationship {
         parent: "log_event".to_owned(),
         child: "logs".to_owned(),
-        label: "read-side projection of log_event + log_resource".to_owned(),
+        label: "read-side projection of log_event + resource".to_owned(),
+        kind: "||..o{",
+    });
+    relationships.push(Relationship {
+        parent: "span".to_owned(),
+        child: "spans".to_owned(),
+        label: "read-side projection of span + resource".to_owned(),
         kind: "||..o{",
     });
     relationships.push(Relationship {

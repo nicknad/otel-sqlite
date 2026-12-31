@@ -273,9 +273,9 @@ fn print_backup_summary(report: &BackupReport) {
             .unwrap_or("(not an otel-sqlite database)")
     );
     println!(
-        "  rows:        log_events={} log_resources={} fts={}",
+        "  rows:        log_events={} resources={} fts={}",
         report.verify.row_counts.log_events,
-        report.verify.row_counts.log_resources,
+        report.verify.row_counts.resources,
         report.verify.row_counts.fts_rows,
     );
     print_search_state(report.verify.search.as_ref());
@@ -380,8 +380,8 @@ fn print_verify_summary(report: &VerifyReport) {
             .unwrap_or("(not an otel-sqlite database)")
     );
     println!(
-        "  rows:        log_events={} log_resources={} fts={}",
-        report.row_counts.log_events, report.row_counts.log_resources, report.row_counts.fts_rows,
+        "  rows:        log_events={} resources={} fts={}",
+        report.row_counts.log_events, report.row_counts.resources, report.row_counts.fts_rows,
     );
     print_search_state(report.search.as_ref());
     println!("  sha256:      {}", report.sha256);

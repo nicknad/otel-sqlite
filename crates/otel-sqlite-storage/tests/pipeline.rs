@@ -392,7 +392,7 @@ fn mixed_origins_are_all_persisted_without_mixing_resources() {
     // Two distinct resources exist and nothing else.
     let services: i64 = conn
         .query_row(
-            "SELECT COUNT(DISTINCT service_name) FROM log_resource",
+            "SELECT COUNT(DISTINCT service_name) FROM resource",
             [],
             |row| row.get(0),
         )

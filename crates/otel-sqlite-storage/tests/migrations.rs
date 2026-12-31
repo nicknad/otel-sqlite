@@ -122,7 +122,8 @@ fn assert_upgraded(path: &std::path::Path) {
     );
 
     assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM log_event"), 2);
-    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM log_resource"), 1);
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM resource"), 1);
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM span"), 0);
     let body: String = conn
         .query_row("SELECT body FROM log_event WHERE id = 1", [], |row| {
             row.get(0)
@@ -267,8 +268,20 @@ fn fresh_database_has_no_metric_objects() {
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(metric_objects, 0, "a fresh schema is logs-only");
+    assert_eq!(metric_objects, 0, "a fresh schema has no metric signal");
     assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM log_event"), 0);
+    assert_eq!(scalar(&conn, "SELECT COUNT(*) FROM span"), 0);
+    let span_indexes: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type = 'index' AND name IN (
+                 'idx_span_start_time', 'idx_span_resource_start', 'idx_span_trace_start'
+             )",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(span_indexes, 3, "baseline must create the trace indexes");
 
     // The baseline must fold in what 001 and 003 used to add, not just omit
     // metrics: incremental FTS triggers and the log scope columns.
@@ -321,7 +334,7 @@ fn fresh_database_has_no_metric_objects() {
         .unwrap();
     assert_eq!(
         applied,
-        vec!["000", "001", "002", "003", "004", "005", "006"]
+        vec!["000", "001", "002", "003", "004", "005", "006", "007"]
     );
     let descriptions: Vec<String> = conn
         .prepare("SELECT DISTINCT description FROM schema_migrations")
@@ -332,7 +345,7 @@ fn fresh_database_has_no_metric_objects() {
         .unwrap();
     assert_eq!(
         descriptions,
-        vec!["Satisfied by squashed logs-only baseline"]
+        vec!["Satisfied by squashed logs-and-traces baseline"]
     );
 }
 

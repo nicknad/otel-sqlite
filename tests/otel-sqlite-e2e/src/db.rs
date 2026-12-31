@@ -152,7 +152,7 @@ mod tests {
             otel_sqlite_storage::latest_schema_version(),
         )?;
         conn.execute(
-            "INSERT INTO log_resource (id, service_name) VALUES ('fixture-resource', 'fixture')",
+            "INSERT INTO resource (id, service_name) VALUES ('fixture-resource', 'fixture')",
             [],
         )?;
         let insert = |run_id: &str| -> anyhow::Result<()> {

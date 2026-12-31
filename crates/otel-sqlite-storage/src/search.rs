@@ -92,7 +92,7 @@ const FULL_TRIGGERS: &[(&str, &str)] = &[
         COALESCE(new.severity_text, ''),
         COALESCE(new.event_name, ''),
         COALESCE(new.scope_name, '')
-    FROM log_resource AS lr
+    FROM resource AS lr
     WHERE lr.id = new.resource_id;
 END;",
     ),
@@ -486,7 +486,7 @@ impl SearchIndex {
                         COALESCE(le.event_name, ''),
                         COALESCE(le.scope_name, '')
                    FROM log_event AS le
-                   JOIN log_resource AS lr ON lr.id = le.resource_id
+                   JOIN resource AS lr ON lr.id = le.resource_id
                   WHERE le.id > ?1 AND le.id <= ?2",
                 params![cursor.last_rowid, next],
             )?,

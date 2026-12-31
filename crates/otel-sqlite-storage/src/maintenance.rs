@@ -192,8 +192,10 @@ fn collect_orphan_dimensions(
     report: &mut PruneReport,
 ) -> Result<(), StorageError> {
     report.resources = tx.execute(
-        "DELETE FROM log_resource WHERE NOT EXISTS (
-            SELECT 1 FROM log_event WHERE resource_id = log_resource.id
+        "DELETE FROM resource WHERE NOT EXISTS (
+            SELECT 1 FROM log_event WHERE resource_id = resource.id
+         ) AND NOT EXISTS (
+            SELECT 1 FROM span WHERE resource_id = resource.id
          )",
         [],
     )?;
@@ -334,7 +336,7 @@ mod tests {
     /// Seeds 6000 log events for quota tests.
     fn seed_logs(conn: &mut Connection, resource_id: &str, count: i64) {
         conn.execute(
-            "INSERT INTO log_resource (id, service_name) VALUES (?1, 'svc')",
+            "INSERT INTO resource (id, service_name) VALUES (?1, 'svc')",
             [resource_id],
         )
         .expect("insert resource");
