@@ -45,7 +45,7 @@ pub(crate) fn resolve_batch_resource(
         identity::resolve_resource(conn, resource, scratch)
     } else {
         let resource = Resource {
-            schema_url: origin.schema_url.clone(),
+            schema_url: origin.schema_url.to_string(),
             ..Resource::default()
         };
         identity::resolve_resource(conn, &resource, scratch)

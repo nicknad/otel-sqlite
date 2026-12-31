@@ -241,7 +241,7 @@ pub struct SpanQuery {
     limit: Option<usize>,
     offset: usize,
     order: SortOrder,
-    after_id: Option<i64>,
+    after_cursor: Option<(i64, i64)>,
 }
 
 impl SpanQuery {
@@ -327,10 +327,11 @@ impl SpanQuery {
         self
     }
 
-    /// Only spans whose span.id is greater than this one.
+    /// Resume strictly after the `(start_time_unix_nano, id)` position of a
+    /// previous page's last row, in this query's [`SortOrder`].
     #[must_use]
-    pub fn after_id(mut self, id: i64) -> Self {
-        self.after_id = Some(id);
+    pub fn after_cursor(mut self, start_time_unix_nano: i64, id: i64) -> Self {
+        self.after_cursor = Some((start_time_unix_nano, id));
         self
     }
 }
@@ -463,8 +464,20 @@ fn compile_span(query: &SpanQuery) -> Result<Compiled, ReadError> {
         values.push(Value::Integer(i64::from(code)));
     }
     push_attribute_filters("s", &query.attributes, &mut where_parts, &mut values)?;
-    if let Some(id) = query.after_id {
-        where_parts.push("s.id > ?".to_owned());
+    if let Some((start_time, id)) = query.after_cursor {
+        where_parts.push(
+            match query.order {
+                SortOrder::NewestFirst => {
+                    "(s.start_time_unix_nano < ? OR (s.start_time_unix_nano = ? AND s.id < ?))"
+                }
+                SortOrder::OldestFirst => {
+                    "(s.start_time_unix_nano > ? OR (s.start_time_unix_nano = ? AND s.id > ?))"
+                }
+            }
+            .to_owned(),
+        );
+        values.push(Value::Integer(start_time));
+        values.push(Value::Integer(start_time));
         values.push(Value::Integer(id));
     }
 

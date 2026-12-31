@@ -292,7 +292,7 @@ mod tests {
         IngestMessage::Logs(LogChunk {
             origin: BatchOrigin {
                 resource: None,
-                schema_url: origin.to_owned(),
+                schema_url: std::sync::Arc::from(origin),
             },
             records: (0..count).map(|_| LogRecord::default()).collect(),
             commit_seq,
@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(log_sizes(&commands), vec![5, 3]);
         for command in &commands {
             match command {
-                WriteCommand::InsertLogs(batch) => match batch.origin.schema_url.as_str() {
+                WriteCommand::InsertLogs(batch) => match &*batch.origin.schema_url {
                     "service-a" => assert_eq!(batch.records.len(), 5),
                     "service-b" => assert_eq!(batch.records.len(), 3),
                     other => panic!("unexpected origin {other}"),
@@ -534,7 +534,7 @@ mod tests {
             .into_iter()
             .filter_map(|command| match command {
                 WriteCommand::InsertLogs(batch) => {
-                    Some((batch.origin.schema_url.clone(), batch.commit_seqs()))
+                    Some((batch.origin.schema_url.to_string(), batch.commit_seqs()))
                 }
                 _ => None,
             })

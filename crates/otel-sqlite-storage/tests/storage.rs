@@ -25,8 +25,10 @@ fn logs_message(records: Vec<LogRecord>) -> IngestMessage {
 fn message_for_service(service: &str, record: LogRecord) -> IngestMessage {
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![("service.name", service).into()])),
-            schema_url: String::new(),
+            resource: Some(Arc::new(Resource::new(vec![
+                ("service.name", service).into(),
+            ]))),
+            schema_url: Arc::from(""),
         },
         records: vec![record],
         commit_seq: 0,
@@ -58,11 +60,11 @@ fn sample_message() -> IngestMessage {
 
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![
+            resource: Some(Arc::new(Resource::new(vec![
                 ("service.name", "checkout").into(),
                 ("retries", 3_i64).into(),
-            ])),
-            schema_url: "https://example.test/schemas".to_owned(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records: vec![
             record,
@@ -618,8 +620,10 @@ fn mapping_fidelity_persists_canonical_structured_values() -> Result<(), Box<dyn
 
     sender.send(IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![("service.name", "checkout").into()])),
-            schema_url: "https://example.test/schemas/logs".to_owned(),
+            resource: Some(Arc::new(Resource::new(vec![
+                ("service.name", "checkout").into(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas/logs"),
         },
         records: vec![LogRecord {
             time_unix_nano: 1_000,
@@ -715,7 +719,7 @@ fn resource_less_group_keeps_its_schema_url() -> Result<(), Box<dyn std::error::
     sender.send(IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
             resource: None,
-            schema_url: "https://example.test/schemas/logs".to_owned(),
+            schema_url: Arc::from("https://example.test/schemas/logs"),
         },
         records: vec![LogRecord {
             time_unix_nano: 1_000,

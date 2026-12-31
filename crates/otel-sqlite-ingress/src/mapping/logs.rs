@@ -43,7 +43,7 @@ pub fn try_convert_batch(value: ResourceLogs) -> Result<LogChunk, IngressError> 
         return Ok(LogChunk {
             origin: BatchOrigin {
                 resource: None,
-                schema_url,
+                schema_url: Arc::from(schema_url),
             },
             records: Vec::new(),
             commit_seq: 0,
@@ -52,7 +52,8 @@ pub fn try_convert_batch(value: ResourceLogs) -> Result<LogChunk, IngressError> 
 
     let resource = resource
         .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Logs))
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     let mut records = Vec::with_capacity(capacity);
     for scope in scope_logs {
         records.extend(convert_scope_records(scope)?);
@@ -61,7 +62,7 @@ pub fn try_convert_batch(value: ResourceLogs) -> Result<LogChunk, IngressError> 
     Ok(LogChunk {
         origin: BatchOrigin {
             resource,
-            schema_url,
+            schema_url: Arc::from(schema_url),
         },
         records,
         commit_seq: 0,
@@ -90,7 +91,9 @@ pub(crate) fn map_chunks(resource_logs: Vec<ResourceLogs>) -> Result<Vec<LogChun
         }
         let resource = resource
             .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Logs))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
+        let schema_url: Arc<str> = Arc::from(schema_url);
         for scope in scope_logs {
             if scope.log_records.is_empty() {
                 continue;
@@ -396,7 +399,7 @@ mod tests {
     };
     use crate::mapping::pb::logs::v1::SeverityNumber;
     use crate::mapping::pb::resource::v1::Resource as ProtoResource;
-    use otel_sqlite_core::model::{AttributeValue, Resource, Severity};
+    use otel_sqlite_core::model::{AttributeValue, Severity};
 
     fn any(kind: Value) -> Option<AnyValue> {
         Some(AnyValue { value: Some(kind) })
@@ -469,9 +472,12 @@ mod tests {
         let batch = try_convert_batch(proto).expect("valid request converts");
 
         assert_eq!(batch.records.len(), 2);
-        assert_eq!(batch.origin.schema_url, "https://example.test/schemas/logs");
         assert_eq!(
-            batch.origin.resource.as_ref().map(Resource::service_name),
+            &*batch.origin.schema_url,
+            "https://example.test/schemas/logs"
+        );
+        assert_eq!(
+            batch.origin.resource.as_ref().map(|r| r.service_name()),
             Some("checkout")
         );
         assert_eq!(
@@ -666,7 +672,10 @@ mod tests {
         }
         let first = &chunks[0];
         assert!(first.origin.resource.is_some());
-        assert_eq!(first.origin.schema_url, "https://example.test/schemas/logs");
+        assert_eq!(
+            &*first.origin.schema_url,
+            "https://example.test/schemas/logs"
+        );
 
         let multi_scope = ResourceLogs {
             scope_logs: vec![

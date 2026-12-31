@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::model::{LogRecord, SpanRecord};
@@ -14,8 +15,8 @@ use super::batch::WriteBatch;
 /// [`WriteBatch`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchOrigin {
-    pub resource: Option<crate::model::Resource>,
-    pub schema_url: String,
+    pub resource: Option<Arc<crate::model::Resource>>,
+    pub schema_url: Arc<str>,
 }
 
 /// One mapped group of log records plus its origin, as handed from ingress to
@@ -330,8 +331,10 @@ mod tests {
     fn sample_log_write(records: usize) -> LogWriteBatch {
         LogWriteBatch::new(
             BatchOrigin {
-                resource: Some(Resource::new(vec![("service.name", "test").into()])),
-                schema_url: "https://example.test".to_owned(),
+                resource: Some(Arc::new(Resource::new(vec![
+                    ("service.name", "test").into(),
+                ]))),
+                schema_url: Arc::from("https://example.test"),
             },
             WriteBatch::from_vec((0..records).map(|_| LogRecord::default()).collect()),
             vec![RecordSegment {

@@ -29,8 +29,8 @@ fn origin(service: &str, host: &str) -> BatchOrigin {
         ])
     };
     BatchOrigin {
-        resource: Some(resource),
-        schema_url: "https://example.test/schemas".to_owned(),
+        resource: Some(Arc::new(resource)),
+        schema_url: Arc::from("https://example.test/schemas"),
     }
 }
 
@@ -625,22 +625,85 @@ fn span_filters_compose_and_expose_stored_fields() {
 }
 
 #[test]
-fn span_after_id_resumes_without_skipping_equal_timestamps() {
-    let (_dir, db) = populated_db();
+fn span_after_cursor_resumes_in_start_time_order_when_ids_run_backwards() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("otel-logs.db");
+    let (sender, receiver) = unbounded();
+    let mut storage = Storage::open(
+        receiver,
+        StorageConfig {
+            sqlite_path: db.clone(),
+            insert_batcher: otel_sqlite_core::storage::InsertBatcherConfig::new(
+                1_000,
+                Duration::from_millis(5),
+            ),
+            ..StorageConfig::default()
+        },
+    )
+    .unwrap();
+    let spans = vec![
+        span_record(
+            [0xAB; 16],
+            [1; 8],
+            [0; 8],
+            "latest",
+            SpanKind::Internal,
+            3_000,
+            3_100,
+            SpanStatus::default(),
+            vec![],
+        ),
+        span_record(
+            [0xAB; 16],
+            [2; 8],
+            [0; 8],
+            "earliest",
+            SpanKind::Internal,
+            1_000,
+            1_100,
+            SpanStatus::default(),
+            vec![],
+        ),
+        span_record(
+            [0xAB; 16],
+            [3; 8],
+            [0; 8],
+            "middle",
+            SpanKind::Internal,
+            2_000,
+            2_100,
+            SpanStatus::default(),
+            vec![],
+        ),
+    ];
+    sender
+        .send(IngestMessage::Traces(SpanChunk {
+            origin: origin("checkout", "node-a"),
+            records: spans,
+            commit_seq: 0,
+        }))
+        .unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+    drop(sender);
+    storage.join().unwrap();
+
     let reader = SpanReader::open(&db).unwrap();
-    let first = reader
-        .run(&SpanQuery::new().order(SortOrder::OldestFirst).limit(2))
-        .unwrap();
-    assert_eq!(first.len(), 2);
-    let resume = reader
-        .run(
-            &SpanQuery::new()
-                .order(SortOrder::OldestFirst)
-                .after_id(first.last().unwrap().id),
-        )
-        .unwrap();
-    assert_eq!(resume.len(), 2);
-    assert!(resume[0].id > first[1].id);
+    let mut names = Vec::new();
+    let mut cursor = None;
+    loop {
+        let mut query = SpanQuery::new()
+            .trace_id([0xAB; 16])
+            .order(SortOrder::OldestFirst)
+            .limit(1);
+        if let Some((start, id)) = cursor {
+            query = query.after_cursor(start, id);
+        }
+        let page = reader.run(&query).unwrap();
+        let Some(last) = page.last() else { break };
+        cursor = Some((last.start_time_unix_nano, last.id));
+        names.extend(page.iter().map(|row| row.name.clone().unwrap()));
+    }
+    assert_eq!(names, vec!["earliest", "middle", "latest"]);
 }
 
 #[test]

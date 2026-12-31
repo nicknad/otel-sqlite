@@ -1,22 +1,23 @@
 use std::sync::Arc;
 
 use otel_sqlite_core::model::{
-    InstrumentationScope as DomainScope, SpanEvent, SpanKind, SpanLink, SpanRecord, SpanStatus,
-    StatusCode,
+    Attribute, InstrumentationScope as DomainScope, SpanEvent, SpanKind, SpanLink, SpanRecord,
+    SpanStatus, StatusCode,
 };
 use otel_sqlite_core::storage::{BatchOrigin, SpanChunk};
 
 use crate::error::IngressError;
 
 use super::common::ParsedId;
-use super::pb::common::v1::InstrumentationScope;
+use super::pb::common::v1::{InstrumentationScope, KeyValue};
 use super::pb::trace::v1::{
     ResourceSpans, ScopeSpans, Span as ProtoSpan, Status as ProtoStatus,
     span::Event as ProtoSpanEvent, span::Link as ProtoSpanLink,
 };
 use super::{
-    Signal, attributes, check_attributes, check_plain_string, check_scope_expansion,
-    convert_resource, parse_span_id, parse_trace_id, record_loss, scope_metadata_bytes, timestamp,
+    Signal, any_value_size, attributes, check_attributes, check_plain_string,
+    check_scope_expansion, convert_resource, parse_span_id, parse_trace_id, record_loss,
+    scope_metadata_bytes, timestamp,
 };
 use crate::config::IngressConfig;
 
@@ -32,7 +33,7 @@ pub fn try_convert_batch(value: ResourceSpans) -> Result<SpanChunk, IngressError
         return Ok(SpanChunk {
             origin: BatchOrigin {
                 resource: None,
-                schema_url,
+                schema_url: Arc::from(schema_url),
             },
             records: Vec::new(),
             commit_seq: 0,
@@ -40,7 +41,8 @@ pub fn try_convert_batch(value: ResourceSpans) -> Result<SpanChunk, IngressError
     }
     let resource = resource
         .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Traces))
-        .transpose()?;
+        .transpose()?
+        .map(Arc::new);
     let mut records = Vec::with_capacity(capacity);
     for scope in scope_spans {
         records.extend(convert_scope_spans(scope)?);
@@ -48,7 +50,7 @@ pub fn try_convert_batch(value: ResourceSpans) -> Result<SpanChunk, IngressError
     Ok(SpanChunk {
         origin: BatchOrigin {
             resource,
-            schema_url,
+            schema_url: Arc::from(schema_url),
         },
         records,
         commit_seq: 0,
@@ -70,7 +72,9 @@ pub fn map_chunks(resource_spans: Vec<ResourceSpans>) -> Result<Vec<SpanChunk>, 
         }
         let resource = resource
             .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Traces))
-            .transpose()?;
+            .transpose()?
+            .map(Arc::new);
+        let schema_url: Arc<str> = Arc::from(schema_url);
         for scope in scope_spans {
             if scope.spans.is_empty() {
                 continue;
@@ -273,6 +277,15 @@ pub struct SpanRequestShape {
     pub chunks: usize,
 }
 
+fn attribute_bytes(attributes: &[KeyValue]) -> usize {
+    attributes.iter().fold(0usize, |total, entry| {
+        total
+            .saturating_add(entry.key.len())
+            .saturating_add(std::mem::size_of::<Attribute>())
+            .saturating_add(entry.value.as_ref().map_or(0, any_value_size))
+    })
+}
+
 /// Pre-mapping validation for one trace export request.
 pub fn validate_request(
     resource_spans: &[ResourceSpans],
@@ -280,6 +293,7 @@ pub fn validate_request(
 ) -> Result<SpanRequestShape, IngressError> {
     let mut total = 0usize;
     let mut chunks = 0usize;
+    let mut subrecord_bytes = 0usize;
     for group in resource_spans {
         check_plain_string(&group.schema_url, limits, "resource.schema_url")?;
         check_attributes(
@@ -338,10 +352,25 @@ pub fn validate_request(
                 for event in &span.events {
                     check_plain_string(&event.name, limits, "span.event.name")?;
                     check_attributes(&event.attributes, limits, "span.event.attributes")?;
+                    subrecord_bytes = subrecord_bytes
+                        .saturating_add(std::mem::size_of::<SpanEvent>())
+                        .saturating_add(event.name.len())
+                        .saturating_add(attribute_bytes(&event.attributes));
                 }
                 for link in &span.links {
                     check_plain_string(&link.trace_state, limits, "span.link.trace_state")?;
                     check_attributes(&link.attributes, limits, "span.link.attributes")?;
+                    subrecord_bytes = subrecord_bytes
+                        .saturating_add(std::mem::size_of::<SpanLink>())
+                        .saturating_add(link.trace_state.len())
+                        .saturating_add(attribute_bytes(&link.attributes));
+                }
+                if subrecord_bytes > limits.max_scope_metadata_expansion_bytes {
+                    return Err(IngressError::Mapping(format!(
+                        "request span events and links expand to ~{subrecord_bytes} bytes, \
+                         limit is {} bytes; reduce events or links per span or split the request",
+                        limits.max_scope_metadata_expansion_bytes
+                    )));
                 }
             }
         }
@@ -362,7 +391,7 @@ mod tests {
     };
     use crate::mapping::pb::resource::v1::Resource as ProtoResource;
     use crate::mapping::pb::trace::v1::span::{Event as SpanEventProto, Link as SpanLinkProto};
-    use otel_sqlite_core::model::{Attribute, AttributeValue, Resource, SpanKind as ModelSpanKind};
+    use otel_sqlite_core::model::{Attribute, AttributeValue, SpanKind as ModelSpanKind};
 
     fn any(kind: Value) -> Option<AnyValue> {
         Some(AnyValue { value: Some(kind) })
@@ -454,11 +483,11 @@ mod tests {
 
         assert_eq!(batch.records.len(), 2);
         assert_eq!(
-            batch.origin.schema_url,
+            &*batch.origin.schema_url,
             "https://example.test/schemas/traces"
         );
         assert_eq!(
-            batch.origin.resource.as_ref().map(Resource::service_name),
+            batch.origin.resource.as_ref().map(|r| r.service_name()),
             Some("checkout")
         );
         let first = &batch.records[0];
@@ -680,8 +709,16 @@ mod tests {
         assert_eq!(chunks[0].records.len(), 1);
         assert_eq!(chunks[1].records.len(), 2);
         assert_eq!(chunks[2].records.len(), 1);
-        assert_eq!(chunks[0].origin.schema_url, "https://example.test/schema");
+        assert_eq!(&*chunks[0].origin.schema_url, "https://example.test/schema");
         assert!(chunks[0].origin.resource.is_some());
+        assert!(Arc::ptr_eq(
+            chunks[0].origin.resource.as_ref().expect("resource"),
+            chunks[1].origin.resource.as_ref().expect("resource"),
+        ));
+        assert!(Arc::ptr_eq(
+            &chunks[0].origin.schema_url,
+            &chunks[1].origin.schema_url,
+        ));
     }
 
     #[test]
@@ -757,6 +794,25 @@ mod tests {
         };
         let error = validate_request(&[request], &limits).expect_err("3 links exceed 2");
         assert!(error.to_string().contains("links, limit is 2"), "{error}");
+    }
+
+    #[test]
+    fn validate_rejects_aggregate_event_link_expansion() {
+        let mut request = minimal_request();
+        request.scope_spans[0].spans[0].events = vec![SpanEventProto::default(); 128];
+        validate_request(&[request.clone()], &IngressConfig::default())
+            .expect("128 events fit the default expansion budget");
+        let limits = IngressConfig {
+            max_scope_metadata_expansion_bytes: 1,
+            ..IngressConfig::default()
+        };
+        let error = validate_request(&[request], &limits).expect_err("aggregate exceeds budget");
+        assert!(error.to_string().contains("expand to"), "{error}");
+
+        let mut request = minimal_request();
+        request.scope_spans[0].spans[0].links = vec![SpanLinkProto::default(); 128];
+        let error = validate_request(&[request], &limits).expect_err("aggregate exceeds budget");
+        assert!(error.to_string().contains("expand to"), "{error}");
     }
 
     fn minimal_request() -> ResourceSpans {

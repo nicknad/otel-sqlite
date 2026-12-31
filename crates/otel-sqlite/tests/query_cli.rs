@@ -22,8 +22,10 @@ fn bin() -> &'static str {
 
 fn sample(service: &str) -> BatchOrigin {
     BatchOrigin {
-        resource: Some(Resource::new(vec![("service.name", service).into()])),
-        schema_url: String::new(),
+        resource: Some(Arc::new(Resource::new(vec![
+            ("service.name", service).into(),
+        ]))),
+        schema_url: Arc::from(""),
     }
 }
 

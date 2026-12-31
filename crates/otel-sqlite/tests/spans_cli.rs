@@ -31,8 +31,8 @@ fn origin(service: &str, host: &str) -> BatchOrigin {
         ])
     };
     BatchOrigin {
-        resource: Some(resource),
-        schema_url: "https://example.test/schemas".to_owned(),
+        resource: Some(Arc::new(resource)),
+        schema_url: Arc::from("https://example.test/schemas"),
     }
 }
 
@@ -386,6 +386,76 @@ fn trace_lists_one_trace_chronologically_in_table_and_json() {
     ]);
     assert!(output.status.success(), "stderr: {}", stderr(&output));
     assert_eq!(stdout(&output).trim(), "[]");
+}
+
+#[test]
+fn trace_spanning_multiple_pages_emits_every_span_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("otel-logs.db");
+    let (sender, receiver) = unbounded();
+    let mut storage = Storage::open(
+        receiver,
+        StorageConfig {
+            sqlite_path: db.clone(),
+            insert_batcher: otel_sqlite_core::storage::InsertBatcherConfig::new(
+                1_000,
+                Duration::from_millis(5),
+            ),
+            ..StorageConfig::default()
+        },
+    )
+    .unwrap();
+    let records = (0..10_001)
+        .map(|i| {
+            let start = ((10_001 - i) * 1_000) as i64;
+            let mut span_id = [0u8; 8];
+            span_id[6..].copy_from_slice(&(i as u16).to_be_bytes());
+            span(
+                [0x11; 16],
+                span_id,
+                [0; 8],
+                &format!("span-{i}"),
+                SpanKind::Internal,
+                start,
+                start + 1,
+                SpanStatus::default(),
+                vec![],
+            )
+        })
+        .collect();
+    sender
+        .send(IngestMessage::Traces(SpanChunk {
+            origin: origin("checkout", "node-a"),
+            records,
+            commit_seq: 0,
+        }))
+        .unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+    drop(sender);
+    storage.join().unwrap();
+
+    let output = run(&[
+        "trace",
+        "11111111111111111111111111111111",
+        "--db",
+        db.to_str().unwrap(),
+        "--format",
+        "ndjson",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    let text = stdout(&output);
+    let names: Vec<String> = text
+        .lines()
+        .map(|line| {
+            let row: serde_json::Value = serde_json::from_str(line).unwrap();
+            row["name"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(names.len(), 10_001);
+    assert_eq!(names[0], "span-10000");
+    assert_eq!(names[10_000], "span-0");
+    let unique: std::collections::BTreeSet<&String> = names.iter().collect();
+    assert_eq!(unique.len(), 10_001, "every span emitted exactly once");
 }
 
 #[test]

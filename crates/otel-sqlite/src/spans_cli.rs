@@ -397,36 +397,120 @@ pub fn run_trace(args: &TraceArgs) -> Result<()> {
         .with_context(|| "trace requires a trace id (32 hex characters)")?;
     let reader =
         SpanReader::open(&args.db).with_context(|| format!("cannot read {}", args.db.display()))?;
-    let mut rows = Vec::new();
-    let mut after_id = None;
+    let stdout = io::stdout();
+    let mut out = BufWriter::new(stdout.lock());
+    let mut state = TraceEmitState::new(!args.no_header);
+    let mut cursor = None;
     loop {
         let mut query = SpanQuery::new()
             .trace_id(trace_id)
             .order(SortOrder::OldestFirst)
             .limit(MAX_LIMIT);
-        if let Some(id) = after_id {
-            query = query.after_id(id);
+        if let Some((start, id)) = cursor {
+            query = query.after_cursor(start, id);
         }
         let page = reader
             .run(&query)
             .with_context(|| format!("query against {} failed", args.db.display()))?;
-        let complete = page.len() < MAX_LIMIT;
-        if let Some(last) = page.last() {
-            after_id = Some(last.id);
+        if page.is_empty() {
+            break;
         }
-        rows.extend(page);
+        match emit_trace_page(&mut state, &mut out, &page, args.format) {
+            Ok(()) => {}
+            Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let complete = page.len() < MAX_LIMIT;
+        cursor = page.last().map(|last| (last.start_time_unix_nano, last.id));
         if complete {
             break;
         }
     }
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    match emit(&mut out, &rows, args.format, !args.no_header) {
+    match finish_trace_emit(&state, &mut out, args.format) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::BrokenPipe => return Ok(()),
         Err(error) => return Err(error.into()),
     }
     out.flush()?;
+    Ok(())
+}
+
+struct TraceEmitState {
+    header: bool,
+    wrote_header: bool,
+    wrote_any: bool,
+    json_rows: usize,
+}
+
+impl TraceEmitState {
+    fn new(header: bool) -> Self {
+        Self {
+            header,
+            wrote_header: false,
+            wrote_any: false,
+            json_rows: 0,
+        }
+    }
+}
+
+fn emit_trace_page(
+    state: &mut TraceEmitState,
+    writer: &mut impl Write,
+    rows: &[SpanRow],
+    format: Format,
+) -> io::Result<()> {
+    match format {
+        Format::Table => {
+            if state.header && !state.wrote_header {
+                write_table_header(writer)?;
+                state.wrote_header = true;
+            }
+            write_table_rows(writer, rows)?;
+        }
+        Format::Json => {
+            if !state.wrote_any {
+                writeln!(writer, "[")?;
+            }
+            for row in rows {
+                if state.json_rows > 0 {
+                    writeln!(writer, ",")?;
+                }
+                serde_json::to_writer_pretty(&mut *writer, &row_json(row))
+                    .map_err(io::Error::other)?;
+                state.json_rows += 1;
+            }
+        }
+        Format::Ndjson => {
+            for row in rows {
+                serde_json::to_writer(&mut *writer, &row_json(row)).map_err(io::Error::other)?;
+                writeln!(writer)?;
+            }
+        }
+    }
+    state.wrote_any = true;
+    Ok(())
+}
+
+fn finish_trace_emit(
+    state: &TraceEmitState,
+    writer: &mut impl Write,
+    format: Format,
+) -> io::Result<()> {
+    match format {
+        Format::Table => {
+            if state.header && !state.wrote_any {
+                writeln!(writer, "no matching spans")?;
+            }
+        }
+        Format::Json => {
+            if state.wrote_any {
+                writeln!(writer, "\n]")?;
+            } else {
+                writeln!(writer, "[]")?;
+            }
+        }
+        Format::Ndjson => {}
+    }
     Ok(())
 }
 
@@ -473,12 +557,20 @@ fn write_table(writer: &mut impl Write, rows: &[SpanRow], header: bool) -> io::R
         return Ok(());
     }
     if header {
-        writeln!(
-            writer,
-            "{:<23}  {:<10}  {:<32}  {:<16}  {:<16}  {:<20}  {:<5}  {:<10}  NAME",
-            "TIME (UTC)", "DURATION", "TRACE", "SPAN", "PARENT", "SERVICE", "STATUS", "KIND"
-        )?;
+        write_table_header(writer)?;
     }
+    write_table_rows(writer, rows)
+}
+
+fn write_table_header(writer: &mut impl Write) -> io::Result<()> {
+    writeln!(
+        writer,
+        "{:<23}  {:<10}  {:<32}  {:<16}  {:<16}  {:<20}  {:<5}  {:<10}  NAME",
+        "TIME (UTC)", "DURATION", "TRACE", "SPAN", "PARENT", "SERVICE", "STATUS", "KIND"
+    )
+}
+
+fn write_table_rows(writer: &mut impl Write, rows: &[SpanRow]) -> io::Result<()> {
     for row in rows {
         writeln!(
             writer,

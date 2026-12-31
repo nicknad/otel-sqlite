@@ -21,11 +21,11 @@ use otel_sqlite_storage::{FtsMode, SearchStatus, Storage, StorageConfig, latest_
 fn sample_message() -> IngestMessage {
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![
+            resource: Some(Arc::new(Resource::new(vec![
                 ("service.name", "checkout").into(),
                 ("retries", 3_i64).into(),
-            ])),
-            schema_url: "https://example.test/schemas".to_owned(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records: vec![
             LogRecord {
@@ -61,11 +61,11 @@ fn sample_message() -> IngestMessage {
 fn sample_span_message() -> IngestMessage {
     IngestMessage::Traces(SpanChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![
+            resource: Some(Arc::new(Resource::new(vec![
                 ("service.name", "checkout").into(),
                 ("retries", 3_i64).into(),
-            ])),
-            schema_url: "https://example.test/schemas".to_owned(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records: vec![SpanRecord {
             trace_id: [0xAB; 16],

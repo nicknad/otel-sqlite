@@ -252,7 +252,7 @@ mod tests {
         fn origin(schema: &str) -> BatchOrigin {
             BatchOrigin {
                 resource: None,
-                schema_url: schema.to_owned(),
+                schema_url: std::sync::Arc::from(schema),
             }
         }
 
@@ -291,7 +291,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec![4, 4]
         );
-        assert!(submissions.iter().all(|s| s.origin.schema_url == "a"));
+        assert!(submissions.iter().all(|s| &*s.origin.schema_url == "a"));
         // Ticket 3 ends inside the first full batch; ticket 7 is split, so
         // only its final flush may complete it.
         assert_eq!(submissions[0].commit_seqs(), vec![3, 7]);
@@ -326,7 +326,7 @@ mod tests {
             submissions
                 .iter()
                 .map(|s| (
-                    s.origin.schema_url.clone(),
+                    s.origin.schema_url.to_string(),
                     s.records.len(),
                     s.commit_seqs()
                 ))
@@ -358,7 +358,7 @@ mod tests {
         fn origin(schema: &str) -> BatchOrigin {
             BatchOrigin {
                 resource: None,
-                schema_url: schema.to_owned(),
+                schema_url: std::sync::Arc::from(schema),
             }
         }
 

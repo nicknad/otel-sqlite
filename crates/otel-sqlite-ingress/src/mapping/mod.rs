@@ -48,9 +48,9 @@ pub mod pb {
 }
 
 pub(crate) use common::{
-    Signal, attribute_value, attributes, check_any_value, check_attributes, check_plain_string,
-    check_scope_expansion, convert_resource, parse_span_id, parse_trace_id, record_loss,
-    scope_metadata_bytes, timestamp,
+    Signal, any_value_size, attribute_value, attributes, check_any_value, check_attributes,
+    check_plain_string, check_scope_expansion, convert_resource, parse_span_id, parse_trace_id,
+    record_loss, scope_metadata_bytes, timestamp,
 };
 
 // Imported here so the logs mapping module can refer to them as

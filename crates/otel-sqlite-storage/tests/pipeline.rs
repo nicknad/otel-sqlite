@@ -84,7 +84,7 @@ fn logs_chunk(first_seq: i64, count: usize) -> IngestMessage {
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
             resource: None,
-            schema_url: "https://example.test/schemas".to_owned(),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records,
         commit_seq: 0,
@@ -104,9 +104,9 @@ fn into_log_chunk(message: IngestMessage) -> LogChunk {
 fn logs_chunk_with_service(service: &str, first_seq: i64, count: usize) -> IngestMessage {
     let mut message = logs_chunk(first_seq, count);
     if let IngestMessage::Logs(chunk) = &mut message {
-        chunk.origin.resource = Some(Resource::new(vec![
+        chunk.origin.resource = Some(Arc::new(Resource::new(vec![
             ("service.name", service.to_owned()).into(),
-        ]));
+        ])));
     }
     message
 }
@@ -683,7 +683,7 @@ fn traces_chunk(first_seq: i64, count: usize) -> IngestMessage {
     IngestMessage::Traces(SpanChunk {
         origin: BatchOrigin {
             resource: None,
-            schema_url: "https://example.test/schemas".to_owned(),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records,
         commit_seq: 0,
@@ -693,9 +693,9 @@ fn traces_chunk(first_seq: i64, count: usize) -> IngestMessage {
 fn traces_chunk_with_service(service: &str, first_seq: i64, count: usize) -> IngestMessage {
     let mut message = traces_chunk(first_seq, count);
     if let IngestMessage::Traces(chunk) = &mut message {
-        chunk.origin.resource = Some(Resource::new(vec![
+        chunk.origin.resource = Some(Arc::new(Resource::new(vec![
             ("service.name", service.to_owned()).into(),
-        ]));
+        ])));
     }
     message
 }

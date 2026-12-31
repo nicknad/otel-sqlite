@@ -339,36 +339,34 @@ impl CommitLedger {
         if !voided {
             self.ages.note_settle(ticket, monotonic_millis());
         }
-        let watermark = {
-            let mut inner = self.lock_inner();
-            if inner.is_settled(ticket) {
-                return;
-            }
+        let mut inner = self.lock_inner();
+        if inner.is_settled(ticket) {
+            return;
+        }
 
-            let progress = inner.progress.get(&ticket).copied().unwrap_or_default();
-            let failed = !voided && progress.dropped > 0;
-            if failed {
-                inner.failed.insert(ticket);
-            }
-            if !failed {
-                inner.progress.remove(&ticket);
-            }
+        let progress = inner.progress.get(&ticket).copied().unwrap_or_default();
+        let failed = !voided && progress.dropped > 0;
+        if failed {
+            inner.failed.insert(ticket);
+        }
+        if !failed {
+            inner.progress.remove(&ticket);
+        }
 
-            if ticket == inner.committed_through + 1 {
-                inner.committed_through = ticket;
-                inner.last_advance_ms = monotonic_millis();
-                let mut next = ticket + 1;
-                while inner.settled_above.remove(&next) {
-                    inner.committed_through = next;
-                    next += 1;
-                }
-            } else if ticket > inner.committed_through {
-                inner.settled_above.insert(ticket);
+        if ticket == inner.committed_through + 1 {
+            inner.committed_through = ticket;
+            inner.last_advance_ms = monotonic_millis();
+            let mut next = ticket + 1;
+            while inner.settled_above.remove(&next) {
+                inner.committed_through = next;
+                next += 1;
             }
-            Watermark {
-                committed_through: inner.committed_through,
-                closed: inner.closed,
-            }
+        } else if ticket > inner.committed_through {
+            inner.settled_above.insert(ticket);
+        }
+        let watermark = Watermark {
+            committed_through: inner.committed_through,
+            closed: inner.closed,
         };
         self.updates.send_replace(watermark);
     }
@@ -392,13 +390,11 @@ impl CommitLedger {
     /// Marks the owning pipeline as gone. Pending and future
     /// [`CommitLedger::wait`] calls resolve with [`CommitOutcome::Closed`].
     pub fn close(&self) {
-        let watermark = {
-            let mut inner = self.lock_inner();
-            inner.closed = true;
-            Watermark {
-                committed_through: inner.committed_through,
-                closed: true,
-            }
+        let mut inner = self.lock_inner();
+        inner.closed = true;
+        let watermark = Watermark {
+            committed_through: inner.committed_through,
+            closed: true,
         };
         self.updates.send_replace(watermark);
     }
@@ -962,6 +958,38 @@ mod tests {
             .expect("watermark waiter finishes")
             .expect("no panic");
         assert_eq!(watermark.committed_through, second);
+    }
+
+    #[tokio::test]
+    async fn concurrent_settlement_never_regresses_the_published_watermark() {
+        for _round in 0..8 {
+            let ledger = Arc::new(CommitLedger::new());
+            let tickets: Vec<u64> = (0..64).map(|_| ledger.issue()).collect();
+            let last = *tickets.last().expect("tickets issued");
+            let waiter = {
+                let ledger = Arc::clone(&ledger);
+                tokio::spawn(async move { ledger.wait_watermark(last).await })
+            };
+            let mut handles = Vec::new();
+            for chunk in tickets.chunks(8) {
+                let ledger = Arc::clone(&ledger);
+                let chunk = chunk.to_vec();
+                handles.push(std::thread::spawn(move || {
+                    for ticket in chunk.iter().rev() {
+                        ledger.complete(*ticket);
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().expect("settler thread");
+            }
+            let watermark = tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .expect("watermark waiter finishes")
+                .expect("no panic");
+            assert_eq!(watermark.committed_through, last);
+            assert_eq!(ledger.watermark().committed_through, last);
+        }
     }
 
     #[tokio::test]

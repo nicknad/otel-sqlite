@@ -28,13 +28,22 @@ impl MaintenanceSection {
     pub(crate) fn apply_to(self, config: &mut MaintenanceConfig) -> Result<()> {
         // A purge schedule exists only when retention is enabled: the
         // `purge_interval` key is meaningless without a retention window.
-        let retention = resolve_retention(self.retention)?;
+        let existing = config.purge;
+        let retention_present = self.retention.is_some();
+        let retention = resolve_retention(self.retention)?.filter(|windows| !windows.is_empty());
+        let retention = if retention_present {
+            retention
+        } else {
+            existing.map(|purge| purge.retention)
+        };
         let interval = match self.purge_interval {
             Some(RawDuration::Enabled(interval)) => Some(interval),
             Some(RawDuration::Disabled) => None,
-            None => Some(DEFAULT_PURGE_INTERVAL),
+            None => existing
+                .map(|purge| purge.interval)
+                .or_else(|| retention_present.then_some(DEFAULT_PURGE_INTERVAL)),
         };
-        config.purge = match (retention.filter(|windows| !windows.is_empty()), interval) {
+        config.purge = match (retention, interval) {
             (Some(retention), Some(interval)) => Some(PurgeSchedule {
                 retention,
                 interval,
