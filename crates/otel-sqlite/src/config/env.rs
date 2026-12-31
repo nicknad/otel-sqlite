@@ -93,6 +93,8 @@ const MAPPINGS: &[Mapping] = &[
         "max_scope_metadata_expansion_bytes",
         Int
     ),
+    mapping!("MAX_SPAN_EVENTS_PER_SPAN", "max_span_events_per_span", Int),
+    mapping!("MAX_SPAN_LINKS_PER_SPAN", "max_span_links_per_span", Int),
     mapping!("SHUTDOWN_TIMEOUT", "shutdown_timeout", Any),
     mapping!("ADMISSION_POLICY", "admission_policy", Str),
     mapping!("ADMIT_MAX_WAIT", "admit_max_wait", Any),

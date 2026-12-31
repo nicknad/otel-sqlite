@@ -26,10 +26,16 @@ const MODEL_DIR: &str = "src/model";
 const REQUIRED_TYPES: &[&str] = &[
     "Attribute",
     "AttributeValue",
+    "InstrumentationScope",
     "LogRecord",
-    "LogScope",
     "Resource",
     "Severity",
+    "SpanEvent",
+    "SpanKind",
+    "SpanLink",
+    "SpanRecord",
+    "SpanStatus",
+    "StatusCode",
 ];
 
 struct Member {
@@ -256,7 +262,7 @@ fn generate() -> String {
     );
     out.push_str("%% Arrows are derived from field/variant types: `Vec<T>` means many.\n");
     out.push_str("%% Enum variants render as `+payload Variant`; `Vec<u8>` is `Vec_u8` and\n");
-    out.push_str("%% `Arc<LogScope>` collapses to `LogScope` (shared, not copied per record).\n");
+    out.push_str("%% `Arc<InstrumentationScope>` collapses to `InstrumentationScope` (shared, not copied per record).\n");
     out.push_str(
         "%% Self-references (`AttributeValue::Array(Vec<AttributeValue>)`) have no arrow.\n",
     );

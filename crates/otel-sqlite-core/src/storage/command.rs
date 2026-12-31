@@ -1,12 +1,12 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::model::LogRecord;
+use crate::model::{LogRecord, SpanRecord};
 
 use super::batch::WriteBatch;
 
 /// Origin metadata shared by all records of one mapped OTLP payload group
-/// (`ResourceLogs`).
+/// (`ResourceLogs` or `ResourceSpans`).
 ///
 /// Records keep their batch-level origin so the insert batcher can combine
 /// arbitrary incoming groups without ever attributing records to the wrong
@@ -36,6 +36,21 @@ pub struct LogChunk {
 }
 
 impl LogChunk {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
+/// One mapped group of spans plus its origin, as handed from ingress to the
+/// storage insert batcher.
+#[derive(Debug)]
+pub struct SpanChunk {
+    pub origin: BatchOrigin,
+    pub records: Vec<SpanRecord>,
+    pub commit_seq: u64,
+}
+
+impl SpanChunk {
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }

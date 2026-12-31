@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{
+    Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
+};
 use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk};
 use otel_sqlite_storage::query::{AttributeFilter, LogQuery, LogReader, ReadError, SortOrder};
 use otel_sqlite_storage::{FtsMode, SearchStatus, Storage, StorageConfig};
@@ -40,7 +42,7 @@ fn record(
         body: body.to_owned(),
         trace_id,
         attributes,
-        scope: Arc::new(LogScope::new(
+        scope: Arc::new(InstrumentationScope::new(
             "scope-a".to_owned(),
             "1.0.0".to_owned(),
             Vec::new(),

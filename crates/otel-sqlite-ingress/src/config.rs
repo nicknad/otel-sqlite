@@ -82,11 +82,16 @@ pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 64 * 1024;
 /// Structured bodies (`ArrayValue`/`KvlistValue`) are bounded by the attribute
 /// byte bounds plus `MAX_NESTING_DEPTH` instead.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+/// Default cap on span events per span.
+pub const DEFAULT_MAX_SPAN_EVENTS_PER_SPAN: usize = 128;
+/// Default cap on span links per span.
+pub const DEFAULT_MAX_SPAN_LINKS_PER_SPAN: usize = 128;
+
 /// Aggregate scope-metadata expansion budget per request: the estimated model
 /// bytes of one `ScopeLogs` metadata block (name + version + schema URL +
 /// attributes) multiplied by the number of member records.
 ///
-/// Mapped records share one `LogScope` per group, so this product is a
+/// Mapped records share one `InstrumentationScope` per group, so this product is a
 /// conservative worst-case bound rather than the actual mapped footprint: it
 /// still rejects a small scope block repeated across the 100k-record cap that
 /// would have forced multi-GiB mappings (and as many duplicated JSON bytes in
@@ -114,6 +119,8 @@ pub const MAX_ATTRIBUTE_KEY_BYTES: usize = 16_384;
 pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SCOPE_METADATA_EXPANSION_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SPAN_EVENTS_PER_SPAN: usize = 100_000;
+pub const MAX_SPAN_LINKS_PER_SPAN: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub struct IngressConfig {
@@ -136,6 +143,10 @@ pub struct IngressConfig {
     pub max_body_bytes: usize,
     /// See `DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES`.
     pub max_scope_metadata_expansion_bytes: usize,
+    /// See `DEFAULT_MAX_SPAN_EVENTS_PER_SPAN`.
+    pub max_span_events_per_span: usize,
+    /// See `DEFAULT_MAX_SPAN_LINKS_PER_SPAN`.
+    pub max_span_links_per_span: usize,
     /// When to acknowledge OTLP export requests. `Commit` (the default)
     /// holds each response until the storage writer has committed the
     /// accepted records; `Enqueue` acknowledges as soon as they entered the
@@ -165,6 +176,8 @@ impl Default for IngressConfig {
             max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_scope_metadata_expansion_bytes: DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES,
+            max_span_events_per_span: DEFAULT_MAX_SPAN_EVENTS_PER_SPAN,
+            max_span_links_per_span: DEFAULT_MAX_SPAN_LINKS_PER_SPAN,
             durability_mode: DurabilityMode::default(),
             tls: None,
             auth: None,
@@ -277,6 +290,18 @@ impl IngressConfig {
             self.max_scope_metadata_expansion_bytes,
             1024,
             MAX_SCOPE_METADATA_EXPANSION_BYTES,
+        )?;
+        Self::ensure_range(
+            "max_span_events_per_span",
+            self.max_span_events_per_span,
+            1,
+            MAX_SPAN_EVENTS_PER_SPAN,
+        )?;
+        Self::ensure_range(
+            "max_span_links_per_span",
+            self.max_span_links_per_span,
+            1,
+            MAX_SPAN_LINKS_PER_SPAN,
         )?;
         // Very large wire budgets multiply by the stream count into
         // gigabytes of worst-case inbound buffering; make sure operators
@@ -473,6 +498,22 @@ mod tests {
             max_scope_metadata_expansion_bytes: MAX_SCOPE_METADATA_EXPANSION_BYTES + 1,
             ..IngressConfig::default()
         });
+        reject!(IngressConfig {
+            max_span_events_per_span: 0,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_events_per_span: MAX_SPAN_EVENTS_PER_SPAN + 1,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_links_per_span: 0,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_links_per_span: MAX_SPAN_LINKS_PER_SPAN + 1,
+            ..IngressConfig::default()
+        });
     }
 
     #[test]
@@ -487,6 +528,8 @@ mod tests {
             max_attribute_value_bytes: MAX_ATTRIBUTE_VALUE_BYTES,
             max_body_bytes: MAX_BODY_BYTES,
             max_scope_metadata_expansion_bytes: MAX_SCOPE_METADATA_EXPANSION_BYTES,
+            max_span_events_per_span: MAX_SPAN_EVENTS_PER_SPAN,
+            max_span_links_per_span: MAX_SPAN_LINKS_PER_SPAN,
             ..IngressConfig::default()
         }
         .validate()

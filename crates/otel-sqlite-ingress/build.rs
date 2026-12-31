@@ -20,7 +20,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("cargo:rerun-if-changed={}", proto_root.display());
 
     tonic_prost_build::configure().compile_protos(
-        &[proto_root.join("opentelemetry/proto/collector/logs/v1/logs_service.proto")],
+        &[
+            proto_root.join("opentelemetry/proto/collector/logs/v1/logs_service.proto"),
+            proto_root.join("opentelemetry/proto/collector/trace/v1/trace_service.proto"),
+        ],
         &[proto_root],
     )?;
 

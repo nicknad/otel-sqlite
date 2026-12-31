@@ -7,9 +7,12 @@ pub mod storage;
 pub mod time;
 
 pub use health::PipelineSample;
-pub use model::{LogRecord, LogScope};
+pub use model::{
+    InstrumentationScope, LogRecord, SpanEvent, SpanKind, SpanLink, SpanRecord, SpanStatus,
+    StatusCode,
+};
 pub use storage::{
     BatchOrigin, CommitLedger, DurabilityMode, IngestMessage, InsertBatcher, InsertBatcherConfig,
-    LogChunk, LogWriteBatch, SyncMode, Watermark, WriteBatch, WriteCommand,
+    LogChunk, LogWriteBatch, SpanChunk, SyncMode, Watermark, WriteBatch, WriteCommand,
 };
 pub use time::{monotonic_millis, saturating_deadline, unix_nano_now};

@@ -1,15 +1,21 @@
 pub mod attribute;
 pub mod log;
 pub mod resource;
+pub mod scope;
 pub mod severity;
+pub mod trace;
 
 pub use attribute::{Attribute, AttributeValue, write_attributes_json_into};
-pub use log::{LogRecord, LogScope};
+pub use log::LogRecord;
 pub use resource::Resource;
+pub use scope::InstrumentationScope;
 pub use severity::Severity;
+pub use trace::{SpanEvent, SpanKind, SpanLink, SpanRecord, SpanStatus, StatusCode};
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
 
     #[test]
@@ -96,5 +102,44 @@ mod tests {
 
         record.span_id = [9; 8];
         assert!(record.has_trace_context());
+    }
+
+    #[test]
+    fn span_kind_maps_known_otlp_numbers_and_rejects_unknown_ones() {
+        assert_eq!(SpanKind::from_u8(0), Some(SpanKind::Unspecified));
+        assert_eq!(SpanKind::from_u8(1), Some(SpanKind::Internal));
+        assert_eq!(SpanKind::from_u8(5), Some(SpanKind::Consumer));
+        assert_eq!(SpanKind::from_u8(6), None);
+        assert_eq!(SpanKind::Server.as_str(), "SPAN_KIND_SERVER");
+    }
+
+    #[test]
+    fn status_code_maps_known_otlp_numbers_and_rejects_unknown_ones() {
+        assert_eq!(StatusCode::from_u8(0), Some(StatusCode::Unset));
+        assert_eq!(StatusCode::from_u8(1), Some(StatusCode::Ok));
+        assert_eq!(StatusCode::from_u8(2), Some(StatusCode::Error));
+        assert_eq!(StatusCode::from_u8(3), None);
+        assert_eq!(StatusCode::Error.as_str(), "STATUS_CODE_ERROR");
+    }
+
+    #[test]
+    fn span_record_tracks_presence_and_shares_the_empty_scope() {
+        let mut record = SpanRecord::default();
+        assert!(!record.has_trace());
+        assert!(!record.has_span());
+        assert!(!record.has_parent_span());
+
+        let other = SpanRecord::default();
+        assert!(Arc::ptr_eq(&record.scope, &other.scope));
+        assert_eq!(record.scope.name(), "");
+        assert_eq!(record.kind, SpanKind::Unspecified);
+        assert_eq!(record.status.code, StatusCode::Unset);
+
+        record.trace_id = [1; 16];
+        record.span_id = [2; 8];
+        record.parent_span_id = [3; 8];
+        assert!(record.has_trace());
+        assert!(record.has_span());
+        assert!(record.has_parent_span());
     }
 }

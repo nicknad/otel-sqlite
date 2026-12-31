@@ -116,6 +116,8 @@ fn top_level_keys_override_defaults() {
          max_attribute_value_bytes = 333
          max_body_bytes = 444
          max_scope_metadata_expansion_bytes = 8192
+         max_span_events_per_span = 33
+         max_span_links_per_span = 44
          shutdown_timeout = 90
 
         [search]
@@ -145,6 +147,8 @@ fn top_level_keys_override_defaults() {
     assert_eq!(config.ingress.max_attribute_value_bytes, 333);
     assert_eq!(config.ingress.max_body_bytes, 444);
     assert_eq!(config.ingress.max_scope_metadata_expansion_bytes, 8192);
+    assert_eq!(config.ingress.max_span_events_per_span, 33);
+    assert_eq!(config.ingress.max_span_links_per_span, 44);
     assert_eq!(config.ingress.shutdown_timeout, Duration::from_secs(90));
 }
 

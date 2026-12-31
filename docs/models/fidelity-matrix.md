@@ -67,7 +67,7 @@ Full name: `opentelemetry.proto.logs.v1.ResourceLogs`
 | proto field | domain | column | classification | loss counter | note |
 |---|---|---|---|---|---|
 | `resource` | `Resource` | `log_resource.id` | `structural` | — | resource group; persisted once per distinct derived id |
-| `scope_logs` | `LogScope` | — | `structural` | — | the scope group vector; one shared LogScope per element |
+| `scope_logs` | `InstrumentationScope` | — | `structural` | — | the scope group vector; one shared InstrumentationScope per element |
 | `schema_url` | `Resource::schema_url` | `log_resource.schema_url` | `mapped` | — | resource-level schema URL; empty stored as NULL |
 
 ## `ScopeLogs`
@@ -76,11 +76,11 @@ Full name: `opentelemetry.proto.logs.v1.ScopeLogs`
 
 | proto field | domain | column | classification | loss counter | note |
 |---|---|---|---|---|---|
-| `scope` | `LogScope::name` | `log_event.scope_name` | `mapped` | — | scope is denormalized onto every log_event row instead of a scope dimension table |
-| `scope` | `LogScope::version` | `log_event.scope_version` | `mapped` | — | empty version stored as NULL |
-| `scope` | `LogScope::attributes_json` | `log_event.scope_attributes_json` | `re-encoded` | — | canonical JSON rendered once per ScopeLogs group and shared by every record through Arc<LogScope> |
+| `scope` | `InstrumentationScope::name` | `log_event.scope_name` | `mapped` | — | scope is denormalized onto every log_event row instead of a scope dimension table |
+| `scope` | `InstrumentationScope::version` | `log_event.scope_version` | `mapped` | — | empty version stored as NULL |
+| `scope` | `InstrumentationScope::attributes_json` | `log_event.scope_attributes_json` | `re-encoded` | — | canonical JSON rendered once per ScopeLogs group and shared by every record through Arc<InstrumentationScope> |
 | `log_records` | `LogRecord` | — | `structural` | — | the record vector itself; each element becomes one log_event row |
-| `schema_url` | `LogScope::schema_url` | `log_event.scope_schema_url` | `mapped` | — | per-scope schema URL; never merged with the resource schema URL |
+| `schema_url` | `InstrumentationScope::schema_url` | `log_event.scope_schema_url` | `mapped` | — | per-scope schema URL; never merged with the resource schema URL |
 
 ## `LogRecord`
 
@@ -118,9 +118,9 @@ Full name: `opentelemetry.proto.common.v1.InstrumentationScope`
 
 | proto field | domain | column | classification | loss counter | note |
 |---|---|---|---|---|---|
-| `name` | `LogScope::name` | `log_event.scope_name` | `mapped` | — | empty scope name stored as NULL |
-| `version` | `LogScope::version` | `log_event.scope_version` | `mapped` | — | empty scope version stored as NULL |
-| `attributes` | `LogScope::attributes_json` | `log_event.scope_attributes_json` | `re-encoded` | — | scope attributes are never merged into the log record's attributes_json |
+| `name` | `InstrumentationScope::name` | `log_event.scope_name` | `mapped` | — | empty scope name stored as NULL |
+| `version` | `InstrumentationScope::version` | `log_event.scope_version` | `mapped` | — | empty scope version stored as NULL |
+| `attributes` | `InstrumentationScope::attributes_json` | `log_event.scope_attributes_json` | `re-encoded` | — | scope attributes are never merged into the log record's attributes_json |
 | `dropped_attributes_count` | — | — | `dropped` | — | no column and no counter: scope-level drops are invisible to readers |
 
 ## `KeyValue`

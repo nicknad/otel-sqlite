@@ -1,6 +1,8 @@
 use std::sync::Arc;
 
-use otel_sqlite_core::model::{AttributeValue, LogRecord, LogScope, Severity};
+use otel_sqlite_core::model::{
+    AttributeValue, InstrumentationScope as DomainScope, LogRecord, Severity,
+};
 use otel_sqlite_core::storage::{BatchOrigin, LogChunk};
 
 use crate::error::IngressError;
@@ -8,7 +10,7 @@ use crate::error::IngressError;
 use super::pb::common::v1::{AnyValue, InstrumentationScope};
 use super::pb::logs::v1::{LogRecord as ProtoLogRecord, ResourceLogs, ScopeLogs};
 use super::{
-    attribute_value, attributes, check_any_value, check_attributes, check_plain_string,
+    Signal, attribute_value, attributes, check_any_value, check_attributes, check_plain_string,
     check_scope_expansion, convert_resource, parse_span_id, parse_trace_id, scope_metadata_bytes,
     timestamp,
 };
@@ -49,7 +51,7 @@ pub fn try_convert_batch(value: ResourceLogs) -> Result<LogChunk, IngressError> 
     }
 
     let resource = resource
-        .map(|resource| convert_resource(resource, schema_url.clone()))
+        .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Logs))
         .transpose()?;
     let mut records = Vec::with_capacity(capacity);
     for scope in scope_logs {
@@ -87,7 +89,7 @@ pub(crate) fn map_chunks(resource_logs: Vec<ResourceLogs>) -> Result<Vec<LogChun
             continue;
         }
         let resource = resource
-            .map(|resource| convert_resource(resource, schema_url.clone()))
+            .map(|resource| convert_resource(resource, schema_url.clone(), Signal::Logs))
             .transpose()?;
         for scope in scope_logs {
             if scope.log_records.is_empty() {
@@ -107,7 +109,7 @@ pub(crate) fn map_chunks(resource_logs: Vec<ResourceLogs>) -> Result<Vec<LogChun
 }
 
 /// Converts one non-empty `ScopeLogs` group's records, sharing one rendered
-/// `LogScope` across them.
+/// `InstrumentationScope` across them.
 fn convert_scope_records(scope: ScopeLogs) -> Result<Vec<LogRecord>, IngressError> {
     let ScopeLogs {
         scope,
@@ -127,8 +129,8 @@ fn convert_scope_records(scope: ScopeLogs) -> Result<Vec<LogRecord>, IngressErro
              ..
          }| (name, version, attributes),
     );
-    let scope_attributes = attributes(scope_attributes)?;
-    let scope = Arc::new(LogScope::new(
+    let scope_attributes = attributes(scope_attributes, Signal::Logs)?;
+    let scope = Arc::new(DomainScope::new(
         scope_name,
         scope_version,
         scope_attributes,
@@ -141,7 +143,10 @@ fn convert_scope_records(scope: ScopeLogs) -> Result<Vec<LogRecord>, IngressErro
     Ok(records)
 }
 
-fn convert_record(value: ProtoLogRecord, scope: &Arc<LogScope>) -> Result<LogRecord, IngressError> {
+fn convert_record(
+    value: ProtoLogRecord,
+    scope: &Arc<DomainScope>,
+) -> Result<LogRecord, IngressError> {
     let ProtoLogRecord {
         time_unix_nano,
         observed_time_unix_nano,
@@ -163,14 +168,14 @@ fn convert_record(value: ProtoLogRecord, scope: &Arc<LogScope>) -> Result<LogRec
         [0; 16]
     } else {
         parse_trace_id(trace_id)
-            .into_id("invalid_trace_id")
+            .into_id("invalid_trace_id", Signal::Logs)
             .unwrap_or_default()
     };
     let span_id = if span_id.is_empty() {
         [0; 8]
     } else {
         parse_span_id(span_id)
-            .into_id("invalid_span_id")
+            .into_id("invalid_span_id", Signal::Logs)
             .unwrap_or_default()
     };
     let (body, body_json) = match body {
@@ -178,11 +183,11 @@ fn convert_record(value: ProtoLogRecord, scope: &Arc<LogScope>) -> Result<LogRec
         None => (String::new(), None),
     };
 
-    let observed_time_unix_nano = timestamp(observed_time_unix_nano);
+    let observed_time_unix_nano = timestamp(observed_time_unix_nano, Signal::Logs);
     let time_unix_nano = if time_unix_nano == 0 {
         observed_time_unix_nano
     } else {
-        timestamp(time_unix_nano)
+        timestamp(time_unix_nano, Signal::Logs)
     };
 
     Ok(LogRecord {
@@ -194,7 +199,7 @@ fn convert_record(value: ProtoLogRecord, scope: &Arc<LogScope>) -> Result<LogRec
         span_id,
         body,
         body_json,
-        attributes: attributes(record_attributes)?,
+        attributes: attributes(record_attributes, Signal::Logs)?,
         dropped_attributes_count,
         flags,
         event_name,
@@ -252,7 +257,7 @@ fn body_value(value: super::AnyValue) -> Result<(String, Option<String>), Ingres
             let items = values
                 .values
                 .into_iter()
-                .map(attribute_value)
+                .map(|value| attribute_value(value, Signal::Logs))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok((
                 String::new(),
@@ -261,7 +266,10 @@ fn body_value(value: super::AnyValue) -> Result<(String, Option<String>), Ingres
         }
         Some(super::AnyValueKind::KvlistValue(values)) => Ok((
             String::new(),
-            Some(AttributeValue::Kvlist(attributes(values.values)?).to_canonical_json()),
+            Some(
+                AttributeValue::Kvlist(attributes(values.values, Signal::Logs)?)
+                    .to_canonical_json(),
+            ),
         )),
         _ => Ok((String::new(), None)),
     }

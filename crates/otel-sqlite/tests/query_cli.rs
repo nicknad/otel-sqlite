@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{
+    Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
+};
 use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk};
 use otel_sqlite_storage::{Storage, StorageConfig};
 
@@ -37,7 +39,7 @@ fn record(timestamp_ns: i64, severity: Severity, body: &str, trace_id: [u8; 16])
             key: "http.status".to_owned(),
             value: AttributeValue::Int(500),
         }],
-        scope: Arc::new(LogScope::default()),
+        scope: Arc::new(InstrumentationScope::default()),
         ..LogRecord::default()
     }
 }

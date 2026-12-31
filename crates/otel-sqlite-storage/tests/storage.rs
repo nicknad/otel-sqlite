@@ -5,7 +5,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{
+    Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
+};
 use otel_sqlite_core::storage::{
     BatchOrigin, IngestMessage, LogChunk, MaintenanceOperation, WriteCommand,
 };
@@ -41,7 +43,7 @@ fn sample_message() -> IngestMessage {
         trace_id: [7; 16],
         span_id: [9; 8],
         event_name: "order.failed".to_owned(),
-        scope: Arc::new(LogScope::new(
+        scope: Arc::new(InstrumentationScope::new(
             "scope-a".to_owned(),
             "1.0.0".to_owned(),
             Vec::new(),
@@ -632,7 +634,7 @@ fn mapping_fidelity_persists_canonical_structured_values() -> Result<(), Box<dyn
                     }]),
                 ]),
             }],
-            scope: Arc::new(LogScope::new(
+            scope: Arc::new(InstrumentationScope::new(
                 "scope-a".to_owned(),
                 "1.0.0".to_owned(),
                 vec![

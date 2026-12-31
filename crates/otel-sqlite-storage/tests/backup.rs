@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{Attribute, InstrumentationScope, LogRecord, Resource, Severity};
 use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk};
 use otel_sqlite_storage::backup::{self, BackupError};
 use otel_sqlite_storage::{FtsMode, SearchStatus, Storage, StorageConfig, latest_schema_version};
@@ -32,7 +32,7 @@ fn sample_message() -> IngestMessage {
                 severity_text: "ERROR".to_owned(),
                 body: "payment failed".to_owned(),
                 event_name: "order.failed".to_owned(),
-                scope: Arc::new(LogScope::new(
+                scope: Arc::new(InstrumentationScope::new(
                     "scope-a".to_owned(),
                     String::new(),
                     Vec::new(),
