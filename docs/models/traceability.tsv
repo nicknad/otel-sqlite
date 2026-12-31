@@ -1,5 +1,5 @@
-# Traceability of the OTLP logs wire model (vendored protobufs) into the
-# in-memory domain model and the SQLite columns it lands in.
+# Traceability of the OTLP logs and traces wire models (vendored protobufs)
+# into the in-memory domain model and the SQLite columns they land in.
 #
 # Machine-checked by crates/otel-sqlite-storage/tests/model_traceability.rs:
 #  * every field of the messages below is classified by at least one row,
@@ -9,7 +9,7 @@
 #    reason emitted by the ingress appears here.
 #
 # One proto field may fan out to several rows when persistence denormalizes it
-# (a scope's name, version and attributes all land on every log_event row).
+# (a scope's name, version and attributes all land on every log_event or span row).
 #
 # classification vocabulary:
 #   mapped     same value reaches storage (renamed or not)
@@ -43,7 +43,7 @@ opentelemetry.proto.logs.v1.ResourceLogs	schema_url	Resource	schema_url	resource
 opentelemetry.proto.resource.v1.Resource	attributes	Resource	attributes	resource.attributes_json	re-encoded		canonical JSON using the same encoding rules as every other attribute column
 opentelemetry.proto.resource.v1.Resource	attributes	Resource	service_name	resource.service_name	derived		extracted from the service.name attribute; last duplicate wins; empty string when absent
 opentelemetry.proto.resource.v1.Resource	attributes	Resource	host_name	resource.host_name	derived		extracted from the host.name attribute; NULL when absent or not a string
-opentelemetry.proto.resource.v1.Resource	dropped_attributes_count				dropped		no column and no counter: only the log record's own dropped count is persisted
+opentelemetry.proto.resource.v1.Resource	dropped_attributes_count				dropped		no column and no counter: only the log record's and span's own dropped counts are persisted
 opentelemetry.proto.resource.v1.Resource	entity_refs				dropped		Development-status entity references; not stored
 opentelemetry.proto.common.v1.InstrumentationScope	name	InstrumentationScope	name	log_event.scope_name	mapped		empty scope name stored as NULL
 opentelemetry.proto.common.v1.InstrumentationScope	version	InstrumentationScope	version	log_event.scope_version	mapped		empty scope version stored as NULL

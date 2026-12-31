@@ -2,10 +2,10 @@
 %% Mermaid viewer or a `mermaid` fenced block.
 %% Source: the schema of a database migrated through 007 (see migrations/*.sql replay order).
 %% Regenerate: UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-storage --test schema_diagram
-%% Signal scope: logs only; migration 005 dropped every metric table.
-%% `logs` is a view, `logs_fts` a contentless FTS5 index kept in sync by triggers;
-%% both are dashed because neither owns storage of its own.
-%% `schema_migrations` is the migration ledger, not log data.
+%% Signal scope: logs and spans; migration 005 dropped every metric table.
+%% `logs` and `spans` are views, `logs_fts` a contentless FTS5 index kept in sync by triggers;
+%% all are dashed because none owns storage of its own.
+%% `schema_migrations` is the migration ledger, not telemetry data.
 erDiagram
     log_event ||..o{ logs : "read-side projection of log_event + resource"
     log_event ||..o{ logs_fts : "rowid = log_event.id, maintained by AFTER INSERT/DELETE triggers"

@@ -19,12 +19,25 @@ use otel_sqlite_e2e::scenarios;
 use otel_sqlite_e2e::server::{EmbeddedServer, RuntimePolicy};
 use otel_sqlite_ingress::mapping::pb::collector::logs::v1::ExportLogsServiceRequest;
 use otel_sqlite_ingress::mapping::pb::collector::logs::v1::logs_service_client::LogsServiceClient;
-use otel_sqlite_ingress::mapping::pb::common::v1::AnyValue;
+use otel_sqlite_ingress::mapping::pb::collector::trace::v1::ExportTraceServiceRequest;
+use otel_sqlite_ingress::mapping::pb::collector::trace::v1::trace_service_client::TraceServiceClient;
 use otel_sqlite_ingress::mapping::pb::common::v1::any_value::Value as AnyValueKind;
+use otel_sqlite_ingress::mapping::pb::common::v1::{
+    AnyValue, InstrumentationScope as ProtoScope, KeyValue,
+};
 use otel_sqlite_ingress::mapping::pb::logs::v1::{
     LogRecord as ProtoLogRecord, ResourceLogs, ScopeLogs,
 };
+use otel_sqlite_ingress::mapping::pb::resource::v1::Resource as ProtoResource;
+use otel_sqlite_ingress::mapping::pb::trace::v1::span::{
+    Event as ProtoSpanEvent, Link as ProtoSpanLink, SpanKind as ProtoSpanKind,
+};
+use otel_sqlite_ingress::mapping::pb::trace::v1::status::StatusCode as ProtoStatusCode;
+use otel_sqlite_ingress::mapping::pb::trace::v1::{
+    ResourceSpans, ScopeSpans, Span as ProtoSpan, Status as ProtoStatus,
+};
 use otel_sqlite_runtime::{MaintenanceConfig, PurgeSchedule};
+use otel_sqlite_storage::query::{SortOrder, SpanQuery, SpanReader};
 use otel_sqlite_test_support::wait_until;
 use tonic::Request;
 
@@ -228,4 +241,268 @@ async fn maintenance_purge_cadence_runs_through_the_real_assembly() {
         db::count_all_log_events(&final_db_path).expect("row count"),
         1
     );
+}
+
+fn string_attribute(key: &str, value: &str) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(AnyValueKind::StringValue(value.to_owned())),
+        }),
+        ..KeyValue::default()
+    }
+}
+
+fn int_attribute(key: &str, value: i64) -> KeyValue {
+    KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(AnyValueKind::IntValue(value)),
+        }),
+        ..KeyValue::default()
+    }
+}
+
+fn shared_resource() -> ProtoResource {
+    ProtoResource {
+        attributes: vec![
+            string_attribute("service.name", "checkout"),
+            string_attribute("host.name", "node-a"),
+        ],
+        ..ProtoResource::default()
+    }
+}
+
+fn shared_log_request(time_unix_nano: u64) -> ExportLogsServiceRequest {
+    ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(shared_resource()),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![ProtoLogRecord {
+                    time_unix_nano,
+                    observed_time_unix_nano: time_unix_nano,
+                    severity_text: "INFO".to_owned(),
+                    body: Some(AnyValue {
+                        value: Some(AnyValueKind::StringValue("order accepted".to_owned())),
+                    }),
+                    ..ProtoLogRecord::default()
+                }],
+                ..ScopeLogs::default()
+            }],
+            schema_url: "https://example.test/schemas".to_owned(),
+        }],
+    }
+}
+
+fn trace_export_request(trace_id: [u8; 16], start_unix_nano: u64) -> ExportTraceServiceRequest {
+    let root = ProtoSpan {
+        trace_id: trace_id.to_vec(),
+        span_id: vec![0x01; 8],
+        trace_state: "vendor=abc".to_owned(),
+        flags: 1,
+        name: "GET /orders".to_owned(),
+        kind: ProtoSpanKind::Server as i32,
+        start_time_unix_nano: start_unix_nano,
+        end_time_unix_nano: start_unix_nano + 4_000,
+        attributes: vec![int_attribute("http.status", 500)],
+        events: vec![ProtoSpanEvent {
+            time_unix_nano: start_unix_nano + 100,
+            name: "cache.miss".to_owned(),
+            attributes: vec![int_attribute("layer", 2)],
+            dropped_attributes_count: 0,
+        }],
+        links: vec![ProtoSpanLink {
+            trace_id: vec![0x08; 16],
+            span_id: vec![0x06; 8],
+            trace_state: "other=1".to_owned(),
+            attributes: vec![string_attribute("rel", "follows")],
+            dropped_attributes_count: 0,
+            flags: 0,
+        }],
+        status: Some(ProtoStatus {
+            message: "boom".to_owned(),
+            code: ProtoStatusCode::Error as i32,
+        }),
+        ..ProtoSpan::default()
+    };
+    let child = ProtoSpan {
+        trace_id: trace_id.to_vec(),
+        span_id: vec![0x02; 8],
+        parent_span_id: vec![0x01; 8],
+        name: "db.query".to_owned(),
+        kind: ProtoSpanKind::Client as i32,
+        start_time_unix_nano: start_unix_nano + 500,
+        end_time_unix_nano: start_unix_nano + 2_000,
+        status: Some(ProtoStatus {
+            message: String::new(),
+            code: ProtoStatusCode::Ok as i32,
+        }),
+        ..ProtoSpan::default()
+    };
+    ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(shared_resource()),
+            scope_spans: vec![ScopeSpans {
+                scope: Some(ProtoScope {
+                    name: "e2e-scope".to_owned(),
+                    version: "1.0.0".to_owned(),
+                    ..ProtoScope::default()
+                }),
+                spans: vec![root, child],
+                schema_url: "https://example.test/scope".to_owned(),
+            }],
+            schema_url: "https://example.test/schemas".to_owned(),
+        }],
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn trace_export_is_durable_across_restart_and_queries_with_shared_resource() {
+    let data_dir = tempfile::tempdir().expect("temp data dir");
+    let listen = free_loopback_port();
+    let server = EmbeddedServer::start(&listen, data_dir.path())
+        .await
+        .expect("embedded pipeline starts");
+    let db_path = server.db_path().to_path_buf();
+
+    let mut logs_client = LogsServiceClient::connect(server.endpoint().to_owned())
+        .await
+        .expect("logs client connects");
+    let mut traces_client = TraceServiceClient::connect(server.endpoint().to_owned())
+        .await
+        .expect("traces client connects");
+
+    let logs_response = logs_client
+        .export(Request::new(shared_log_request(1_000)))
+        .await
+        .expect("log export accepted");
+    assert_eq!(
+        logs_response
+            .into_inner()
+            .partial_success
+            .map_or(0, |partial| partial.rejected_log_records),
+        0
+    );
+    let trace_response = traces_client
+        .export(Request::new(trace_export_request([0xAB; 16], 1_000)))
+        .await
+        .expect("trace export accepted");
+    assert_eq!(
+        trace_response
+            .into_inner()
+            .partial_success
+            .map_or(0, |partial| partial.rejected_spans),
+        0
+    );
+
+    assert_eq!(db::count_all_log_events(&db_path).unwrap(), 1);
+    assert_eq!(db::count_all_spans(&db_path).unwrap(), 2);
+    let conn = db::open_readonly(&db_path).unwrap();
+    let resources: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        resources, 1,
+        "logs and spans with the same resource share one row"
+    );
+    let shared: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM resource r
+             WHERE EXISTS (SELECT 1 FROM log_event WHERE resource_id = r.id)
+               AND EXISTS (SELECT 1 FROM span WHERE resource_id = r.id)",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        shared, 1,
+        "the shared resource is referenced by both signals"
+    );
+    let rows: Vec<(String, String, Option<String>, i64)> = conn
+        .prepare(
+            "SELECT name, hex(trace_id),
+                    CASE WHEN parent_span_id IS NULL THEN NULL ELSE hex(parent_span_id) END,
+                    status_code
+             FROM span ORDER BY start_time_unix_nano",
+        )
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![
+            (
+                "GET /orders".to_owned(),
+                "ABABABABABABABABABABABABABABABAB".to_owned(),
+                None,
+                2
+            ),
+            (
+                "db.query".to_owned(),
+                "ABABABABABABABABABABABABABABABAB".to_owned(),
+                Some("0101010101010101".to_owned()),
+                1
+            ),
+        ]
+    );
+    drop(conn);
+
+    let reader = SpanReader::open(&db_path).unwrap();
+    let spans = reader
+        .run(
+            &SpanQuery::new()
+                .trace_id([0xAB; 16])
+                .order(SortOrder::OldestFirst),
+        )
+        .unwrap();
+    assert_eq!(spans.len(), 2);
+    assert_eq!(spans[0].service_name, "checkout");
+    assert_eq!(spans[0].events[0]["name"], "cache.miss");
+    assert_eq!(spans[0].links[0]["attributes"]["rel"], "follows");
+    assert_eq!(
+        spans[0].resource_schema_url.as_deref(),
+        Some("https://example.test/schemas")
+    );
+    assert_eq!(spans[1].parent_span_id.as_deref(), Some("0101010101010101"));
+
+    server.shutdown().await.expect("graceful shutdown");
+    let restarted = EmbeddedServer::start(&free_loopback_port(), data_dir.path())
+        .await
+        .expect("embedded pipeline restarts on the same database");
+    assert_eq!(db::count_all_log_events(restarted.db_path()).unwrap(), 1);
+    assert_eq!(db::count_all_spans(restarted.db_path()).unwrap(), 2);
+    let reader = SpanReader::open(restarted.db_path()).unwrap();
+    assert_eq!(
+        reader
+            .run(&SpanQuery::new().trace_id([0xAB; 16]))
+            .unwrap()
+            .len(),
+        2
+    );
+
+    let mut traces_client = TraceServiceClient::connect(restarted.endpoint().to_owned())
+        .await
+        .expect("traces client reconnects after restart");
+    traces_client
+        .export(Request::new(trace_export_request([0xCD; 16], 10_000)))
+        .await
+        .expect("post-restart trace export accepted");
+    assert_eq!(db::count_all_spans(restarted.db_path()).unwrap(), 4);
+    let conn = db::open_readonly(restarted.db_path()).unwrap();
+    let resources: i64 = conn
+        .query_row("SELECT COUNT(*) FROM resource", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(
+        resources, 1,
+        "post-restart spans reuse the shared resource row"
+    );
+    drop(conn);
+    restarted
+        .shutdown()
+        .await
+        .expect("second graceful shutdown");
 }

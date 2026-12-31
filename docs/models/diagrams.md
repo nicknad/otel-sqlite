@@ -9,12 +9,12 @@ edit and regenerate those, never the fences below.
 UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-storage --test model_traceability
 ```
 
-## Wire model: how an OTLP logs export nests
+## Wire model: how OTLP logs and traces exports nest
 
 Source: [`wire.mmd`](wire.mmd)
 
 ```mermaid
-%% HAND-WRITTEN (not generated). The wire model: how an OTLP logs export nests.
+%% HAND-WRITTEN (not generated). The wire model: how OTLP logs and traces exports nest.
 %% Source of truth: crates/otel-sqlite-ingress/proto/opentelemetry/proto/**.
 %% Field-level fidelity per message is in fidelity-matrix.md; this diagram only
 %% shows containment and repetition, which is what explains the row shapes.
@@ -22,14 +22,27 @@ classDiagram
     class ExportLogsServiceRequest {
         +ResourceLogs[] resource_logs
     }
+    class ExportTraceServiceRequest {
+        +ResourceSpans[] resource_spans
+    }
     class ResourceLogs {
         +Resource resource
         +ScopeLogs[] scope_logs
         +string schema_url
     }
+    class ResourceSpans {
+        +Resource resource
+        +ScopeSpans[] scope_spans
+        +string schema_url
+    }
     class ScopeLogs {
         +InstrumentationScope scope
         +LogRecord[] log_records
+        +string schema_url
+    }
+    class ScopeSpans {
+        +InstrumentationScope scope
+        +Span[] spans
         +string schema_url
     }
     class Resource {
@@ -56,6 +69,42 @@ classDiagram
         +bytes span_id
         +string event_name
     }
+    class Span {
+        +bytes trace_id
+        +bytes span_id
+        +string trace_state
+        +bytes parent_span_id
+        +fixed32 flags
+        +string name
+        +SpanKind kind
+        +fixed64 start_time_unix_nano
+        +fixed64 end_time_unix_nano
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+        +SpanEvent[] events
+        +uint32 dropped_events_count
+        +SpanLink[] links
+        +uint32 dropped_links_count
+        +Status status
+    }
+    class SpanEvent {
+        +fixed64 time_unix_nano
+        +string name
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+    }
+    class SpanLink {
+        +bytes trace_id
+        +bytes span_id
+        +string trace_state
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+        +fixed32 flags
+    }
+    class Status {
+        +string message
+        +StatusCode code
+    }
     class KeyValue {
         +string key
         +AnyValue value
@@ -80,14 +129,25 @@ classDiagram
     }
 
     ExportLogsServiceRequest --> ResourceLogs : resource_logs
+    ExportTraceServiceRequest --> ResourceSpans : resource_spans
     ResourceLogs --> Resource : resource
     ResourceLogs --> ScopeLogs : scope_logs
+    ResourceSpans --> Resource : resource
+    ResourceSpans --> ScopeSpans : scope_spans
     ScopeLogs --> InstrumentationScope : scope
     ScopeLogs --> LogRecord : log_records
+    ScopeSpans --> InstrumentationScope : scope
+    ScopeSpans --> Span : spans
     Resource --> KeyValue : attributes
     InstrumentationScope --> KeyValue : attributes
     LogRecord --> KeyValue : attributes
     LogRecord --> AnyValue : body
+    Span --> KeyValue : attributes
+    Span --> SpanEvent : events
+    Span --> SpanLink : links
+    Span --> Status : status
+    SpanEvent --> KeyValue : attributes
+    SpanLink --> KeyValue : attributes
     KeyValue --> AnyValue : value
     AnyValue --> ArrayValue : array_value
     AnyValue --> KeyValueList : kvlist_value
@@ -266,10 +326,10 @@ Source: [`schema.mmd`](schema.mmd)
 %% Mermaid viewer or a `mermaid` fenced block.
 %% Source: the schema of a database migrated through 007 (see migrations/*.sql replay order).
 %% Regenerate: UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-storage --test schema_diagram
-%% Signal scope: logs only; migration 005 dropped every metric table.
-%% `logs` is a view, `logs_fts` a contentless FTS5 index kept in sync by triggers;
-%% both are dashed because neither owns storage of its own.
-%% `schema_migrations` is the migration ledger, not log data.
+%% Signal scope: logs and spans; migration 005 dropped every metric table.
+%% `logs` and `spans` are views, `logs_fts` a contentless FTS5 index kept in sync by triggers;
+%% all are dashed because none owns storage of its own.
+%% `schema_migrations` is the migration ledger, not telemetry data.
 erDiagram
     log_event ||..o{ logs : "read-side projection of log_event + resource"
     log_event ||..o{ logs_fts : "rowid = log_event.id, maintained by AFTER INSERT/DELETE triggers"
@@ -406,21 +466,22 @@ erDiagram
 Source: [`pipeline.mmd`](pipeline.mmd)
 
 ```mermaid
-%% HAND-WRITTEN (not generated). The path a log record takes through the
+%% HAND-WRITTEN (not generated). The path a log record or span takes through the
 %% application, with the module that owns each conversion. The seams are the
-%% interesting part: three codecs turn a proto message into a row.
+%% interesting part: both signals share the pipeline, resource identity and
+%% single SQLite writer.
 flowchart TD
     client["OTLP client / SDK / Collector exporter"]
 
     subgraph ingress_crate["otel-sqlite-ingress"]
-        grpc["grpc.rs + logs.rs<br/>LogsService.Export"]
-        validate["mapping/logs.rs::validate_request<br/>size + depth bounds"]
-        mapping["mapping/logs.rs + common.rs<br/>proto -> LogRecord, Resource, LogScope"]
+        grpc["grpc.rs + logs.rs + traces.rs<br/>LogsService.Export / TraceService.Export"]
+        validate["mapping/logs.rs + mapping/traces.rs::validate_request<br/>size + depth bounds"]
+        mapping["mapping/logs.rs + mapping/traces.rs + common.rs<br/>proto -> LogRecord / SpanRecord, Resource, InstrumentationScope"]
         grpc --> validate --> mapping
     end
 
     subgraph core_crate["otel-sqlite-core"]
-        model["model/log.rs<br/>LogRecord, LogScope<br/>model/resource.rs, attribute.rs, severity.rs"]
+        model["model/log.rs + model/trace.rs<br/>LogRecord, SpanRecord, InstrumentationScope<br/>model/resource.rs, attribute.rs, severity.rs"]
     end
 
     subgraph storage_crate["otel-sqlite-storage"]
@@ -428,24 +489,30 @@ flowchart TD
         batcher["batcher.rs<br/>insert batcher"]
         cmd_q[("bounded command queue<br/>single consumer")]
         writer["writer.rs<br/>the only SQLite connection"]
-        identity["command/identity.rs<br/>Resource -> log_resource upsert"]
-        insert["command/logs.rs<br/>LogRecord -> log_event insert"]
+        identity["command/identity.rs<br/>Resource -> resource upsert"]
+        insert_logs["command/logs.rs<br/>LogRecord -> log_event insert"]
+        insert_spans["command/traces.rs<br/>SpanRecord -> span insert"]
         ingest_q --> batcher --> cmd_q --> writer
         writer --> identity
-        writer --> insert
+        writer --> insert_logs
+        writer --> insert_spans
     end
 
-    runtime["otel-sqlite-runtime<br/>scheduler.rs / worker.rs<br/>retention, checkpoint, ANALYZE, VACUUM"]
+    runtime["otel-sqlite-runtime<br/>scheduler.rs / worker.rs<br/>per-signal retention, checkpoint, ANALYZE, VACUUM"]
 
     client -->|"OTLP/gRPC"| grpc
-    mapping -->|"LogChunk: BatchOrigin + records"| ingest_q
+    mapping -->|"LogChunk / SpanChunk: BatchOrigin + records"| ingest_q
     mapping -.->|"constructs"| model
-    insert -.->|"reads"| model
+    insert_logs -.->|"reads"| model
+    insert_spans -.->|"reads"| model
     runtime -->|"ordinary write commands"| cmd_q
 
-    identity --> resource_tbl[("log_resource")]
-    insert --> event_tbl[("log_event")]
-    insert -.->|"AFTER INSERT trigger"| fts_tbl[("logs_fts (FTS5)")]
-    event_tbl --> view_tbl[("logs view")]
-    resource_tbl --> view_tbl
+    identity --> resource_tbl[("resource")]
+    insert_logs --> event_tbl[("log_event")]
+    insert_spans --> span_tbl[("span")]
+    insert_logs -.->|"AFTER INSERT trigger"| fts_tbl[("logs_fts (FTS5)")]
+    event_tbl --> logs_view[("logs view")]
+    resource_tbl --> logs_view
+    span_tbl --> spans_view[("spans view")]
+    resource_tbl --> spans_view
 ```

@@ -57,8 +57,8 @@ reason — the test fails on anything unaccounted for.
 | `LogsData` | excluded: canonical container for file embeds and non-OTLP transports; the gRPC path delivers ExportLogsServiceRequest, so it is compiled but never instantiated |
 | `TracesData` | excluded: canonical container for file embeds and non-OTLP transports; the gRPC path delivers ExportTraceServiceRequest, so it is compiled but never instantiated |
 | `EntityRef` | excluded: Development-status entity references; not consumed |
-| `ExportLogsServiceResponse` | excluded: wire response envelope; carries no log data to store |
-| `ExportLogsPartialSuccess` | excluded: partial-success bookkeeping; carries no log data to store |
+| `ExportLogsServiceResponse` | excluded: wire response envelope; carries no telemetry data to store |
+| `ExportLogsPartialSuccess` | excluded: partial-success bookkeeping; carries no telemetry data to store |
 | `ExportTraceServiceResponse` | excluded: wire response envelope; carries no span data to store |
 | `ExportTracePartialSuccess` | excluded: partial-success bookkeeping; carries no span data to store |
 
@@ -205,7 +205,7 @@ Full name: `opentelemetry.proto.resource.v1.Resource`
 | `attributes` | `Resource::attributes` | `resource.attributes_json` | `re-encoded` | — | canonical JSON using the same encoding rules as every other attribute column |
 | `attributes` | `Resource::service_name` | `resource.service_name` | `derived` | — | extracted from the service.name attribute; last duplicate wins; empty string when absent |
 | `attributes` | `Resource::host_name` | `resource.host_name` | `derived` | — | extracted from the host.name attribute; NULL when absent or not a string |
-| `dropped_attributes_count` | — | — | `dropped` | — | no column and no counter: only the log record's own dropped count is persisted |
+| `dropped_attributes_count` | — | — | `dropped` | — | no column and no counter: only the log record's and span's own dropped counts are persisted |
 | `entity_refs` | — | — | `dropped` | — | Development-status entity references; not stored |
 
 ## `InstrumentationScope`

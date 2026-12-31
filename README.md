@@ -1,7 +1,7 @@
 # OTLP SQLite Sink
 
-Small OpenTelemetry log sink: receives OTLP over gRPC, stores logs in
-SQLite. Terminates the pipeline — nothing is forwarded.
+Small OpenTelemetry logs-and-traces sink: receives OTLP over gRPC, stores
+logs and spans in SQLite. Terminates the pipeline — nothing is forwarded.
 
 Pipeline: `gRPC ingress → bounded ingest queue (all-or-nothing admission) →
 insert batcher → bounded command queue → single SQLite writer (WAL)`.
@@ -34,9 +34,10 @@ docker run -d --name otel-sqlite \
 docker logs otel-sqlite
 ```
 
-Point any OTLP/gRPC log exporter at `localhost:4317`; logs land in SQLite in
-the `otel-sqlite-data` volume. This exact block is CI-verified verbatim
-against the published image on both linux/amd64 and linux/arm64.
+Point any OTLP/gRPC log or trace exporter at `localhost:4317`; logs and spans
+land in SQLite in the `otel-sqlite-data` volume. This exact block is
+CI-verified verbatim against the published image on both linux/amd64 and
+linux/arm64.
 
 > **Cleartext warning:** the container default accepts OTLP from every network
 > the container is on. Keep it isolated/trusted, or bring `[tls]` + `[auth]`
@@ -44,18 +45,35 @@ against the published image on both linux/amd64 and linux/arm64.
 > [docs/operations/docker.md](docs/operations/docker.md)); pin releases by
 digest for reproducible deploys.
 
+## Reading stored data
+
+All read commands open the database read-only and can run against a live
+server. `query` stays logs-only; `spans` and `trace` cover traces:
+
+```sh
+otel-sqlite query --db otel-logs.db --service checkout --since 15m
+otel-sqlite spans --db otel-logs.db --service checkout --status error --format json
+otel-sqlite spans --db otel-logs.db --trace-id <32-hex> --attr http.status=500
+otel-sqlite trace --db otel-logs.db <32-hex-trace-id>
+otel-sqlite trace <32-hex-trace-id> --format ndjson
+```
+
+`spans` supports `--since`, `--until`, repeatable `--service`, `--trace-id`,
+`--span-id`, `--name`, `--status error|ok|unset`, repeatable `--attr`,
+`--limit`, `--offset`, `--order`, and table/json/ndjson output. `trace` lists
+one trace's spans chronologically with parent/span ids, service, status,
+duration and name. `query` supports the same output formats plus log filters
+and body full-text `--match`; full-text search is not supported for spans.
+
 ## Project scope
 
-**Logs** are the supported end-to-end pipeline (ingest, storage,
-durability, performance).
+**Logs and traces** are supported end-to-end (ingest, storage, retention,
+durability, query, backup and restore). Metrics are not.
 
-- **Metrics: unsupported.** Service removed from the gRPC endpoint; exports
-  return `UNIMPLEMENTED`. The schema is logs-only: new databases use the
-  squashed baseline with no metric objects, and legacy databases drop the
-  metric tables at migration `005`.
-- **Traces: unsupported and out of scope.** No `TraceService` served;
-  `ResourceSpans` not handled. Calls return `UNIMPLEMENTED`; send
-  operational telemetry as logs.
+- **Metrics: unsupported.** No metrics service is served; exports return
+  `UNIMPLEMENTED`. New databases use the squashed logs-and-traces baseline
+  with no metric objects, and legacy databases drop the metric tables at
+  migration `005`.
 
 ## Mapping fidelity
 
@@ -65,8 +83,11 @@ OTLP values persist with no silent conversion:
   persist as canonical JSON in `body` / `attributes_json`: arrays stay
   arrays, kvlists become sorted-key objects (duplicate keys collapse to
   last), bytes hex-encode, non-finite doubles become `null`.
-- Scope attributes and schema URLs persist (denormalized onto `log_event`);
-  group schema URL persists on the resource.
+- Scope attributes and schema URLs persist (denormalized onto `log_event` and
+  `span`); group schema URL persists on the shared `resource` row.
+- Span events and links persist in order as canonical JSON (`events_json`,
+  `links_json`) on the `span` row; they are readable in `spans`/`trace` output
+  but not individually indexed.
 - Malformed trace/span ids (wrong length or all-zeroes) map to **no trace
   context** and count under `otlp_mapping_loss_total`
   (`invalid_trace_id` / `invalid_span_id`); per OTLP `SHOULD`, the request
@@ -80,22 +101,25 @@ Intentional limitations (all rejected visibly or counted in
 - Profiling-only `AnyValue.string_value_strindex` / `KeyValue.key_strindex`
   carry no non-Profiling content per proto — treated as absent (`null`).
 - Bytes log bodies render as lossy UTF-8 text (attribute bytes hex-encode).
-- Traces and metrics signals are out of scope.
+- Metrics signal is out of scope; span full-text search is not supported
+  (use `spans`/`trace` filters).
 
 ## Architecture
 
 Strict **single-writer**:
 
 ```text
-OTLP/gRPC ──▶ Ingress ──▶ ingest queue ──▶ insert batcher ─┐
-                                                           ├─▶ command queue ──▶ SQLite Writer ──▶ SQLite
-Maintenance Worker ────────────────────────────────────────┘
+OTLP/gRPC (logs + traces) ──▶ Ingress ──▶ ingest queue ──▶ insert batcher ─┐
+                                                                            ├─▶ command queue ──▶ SQLite Writer ──▶ SQLite
+Maintenance Worker ─────────────────────────────────────────────────────────┘
 ```
 
 Only the SQLite writer (`otel-sqlite-storage`) owns the SQLite connection.
-The insert batcher (same crate) and maintenance worker
-(`otel-sqlite-runtime`) are **producers** on the shared bounded command
-queue; ingress reaches the batcher via the bounded ingest queue.
+Both OTLP services are served unconditionally on the same listener and share
+one ingress core, ingest queue, insert batcher, command queue and writer. The
+insert batcher (same crate) and maintenance worker (`otel-sqlite-runtime`) are
+**producers** on the shared bounded command queue; ingress reaches the batcher
+via the bounded ingest queue. Logs and spans share one `resource` table.
 
 The pipeline is assembled in exactly one place:
 `crates/otel-sqlite/src/pipeline.rs` (the package's library target, shared
@@ -121,15 +145,26 @@ daily, `VACUUM` daily; retention off unless configured:
 
 ```toml
 [maintenance]
-retention = "7d"            # or [maintenance.retention] logs = "7d"
+retention = "7d"            # uniform window covers both logs and spans
+
+# Or per signal:
+# [maintenance.retention]
+# logs = "7d"
+# spans = "24h"             # omitted key inherits the other explicit window
+# spans = "off"             # "off" disables that signal's purge
 ```
 
-Purge deletes expired log records plus orphaned resources, so nothing grows
-unbounded. The search index is trigger-maintained, so purged records leave no
-stale hits. It is body-only by default (`[search] mode = "body"`); `full`
-keeps the legacy six-column index and `off` removes trigger maintenance
+Purge deletes expired log records and spans using their per-signal windows,
+then removes resource rows referenced by neither signal, so nothing grows
+unbounded. A scalar `retention` applies to both signals; table-form `logs` and
+`spans` are independent and an omitted key inherits the other explicit window.
+The search index is log-only and trigger-maintained, so purged log records
+leave no stale hits. It is body-only by default (`[search] mode = "body"`);
+`full` keeps the legacy six-column index and `off` removes trigger maintenance
 entirely. `rebuild_fts_interval` (off by default) restarts the bounded
-background rebuild — recovery for a corrupted index only.
+background rebuild — recovery for a corrupted index only. Size-quota eviction
+also evicts the oldest rows across both `log_event` and `span` by their time
+columns, keeping the newest telemetry.
 
 The writer coalesces consecutive insert commands into one SQLite transaction
 up to `group_commit_max_records` (default 1000, `0` disables). This targets
@@ -181,8 +216,8 @@ a retryable error.
   `sidecar_health_state`. **Plain HTTP by design** — bind localhost and put
   TLS/auth on a reverse proxy for remote scraping. No built-in auth
   (`[tls]` covers only the OTLP listener).
-- **gRPC health** (`grpc.health.v1`) on the OTLP port. Overall + logs
-  service report `NOT_SERVING` unless writer *and* batcher are running;
+- **gRPC health** (`grpc.health.v1`) on the OTLP port. Overall, logs and traces
+  services report `NOT_SERVING` unless writer *and* batcher are running;
   shutdown flips to `NOT_SERVING` before draining.
 - **Startup readiness**: `Storage::open` blocks until the database is opened,
   migrations are applied, the startup WAL checkpoint completes, and file
@@ -256,9 +291,11 @@ otel-sqlite check    --config otel-sqlite.toml
 ```
 
 `backup` copies a consistent snapshot through the WAL, normalizes to one
-self-contained file, verifies integrity/foreign-keys/row-counts, prunes
-beyond `--keep`. `restore` refuses non-empty dirs and verifies before/after.
-`verify` exits non-zero on corruption. `check` is a non-mutating preflight:
+self-contained file, verifies integrity/foreign-keys/row counts
+(`log_events`, `spans`, `resources`, `fts_rows`), prunes beyond `--keep`.
+`restore` refuses non-empty dirs and verifies before/after. `verify` exits
+non-zero on corruption and remains read-only tolerant of pre-007 databases
+(missing `span` table and legacy `log_resource`). `check` is a non-mutating preflight:
 it loads and validates the effective config, parses TLS certificates/keys,
 validates the bearer-token file, and inspects the schema read-only (reporting
 pending migrations and refusing a database newer than the binary) without

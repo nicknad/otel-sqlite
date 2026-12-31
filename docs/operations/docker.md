@@ -42,6 +42,8 @@ durations with a unit or bare seconds, floats like `0.8`).
 | `OTEL_SQLITE_MAX_ATTRIBUTE_VALUE_BYTES` | `max_attribute_value_bytes` | integer |
 | `OTEL_SQLITE_MAX_BODY_BYTES` | `max_body_bytes` | integer |
 | `OTEL_SQLITE_MAX_SCOPE_METADATA_EXPANSION_BYTES` | `max_scope_metadata_expansion_bytes` | integer |
+| `OTEL_SQLITE_MAX_SPAN_EVENTS_PER_SPAN` | `max_span_events_per_span` | integer |
+| `OTEL_SQLITE_MAX_SPAN_LINKS_PER_SPAN` | `max_span_links_per_span` | integer |
 | `OTEL_SQLITE_SHUTDOWN_TIMEOUT` | `shutdown_timeout` | `"30s"` |
 | `OTEL_SQLITE_SQLITE_PATH` | `sqlite_path` | path |
 | `OTEL_SQLITE_COMMAND_QUEUE_CAPACITY` | `command_queue_capacity` | integer |
@@ -61,7 +63,7 @@ durations with a unit or bare seconds, floats like `0.8`).
 | `OTEL_SQLITE_DURABILITY_MODE` | `durability.mode` | `commit|enqueue` |
 | `OTEL_SQLITE_DURABILITY_SYNCHRONOUS` | `durability.synchronous` | `normal|full` |
 | `OTEL_SQLITE_SEARCH_MODE` | `search.mode` | `off|body|full` |
-| `OTEL_SQLITE_MAINTENANCE_RETENTION` | `maintenance.retention` | `"7d"` or `"off"` (uniform window; the per-signal table form is TOML-only) |
+| `OTEL_SQLITE_MAINTENANCE_RETENTION` | `maintenance.retention` | `"7d"` or `"off"` (uniform window for logs and spans; per-signal `[maintenance.retention] logs/spans` is TOML-only) |
 | `OTEL_SQLITE_MAINTENANCE_PURGE_INTERVAL` | `maintenance.purge_interval` | `"15m"` |
 | `OTEL_SQLITE_MAINTENANCE_CHECKPOINT_INTERVAL` | `maintenance.checkpoint_interval` | `"5m"` or `"off"` |
 | `OTEL_SQLITE_MAINTENANCE_CHECKPOINT_MODE` | `maintenance.checkpoint_mode` | `passive|full|restart|truncate` |

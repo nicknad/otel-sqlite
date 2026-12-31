@@ -271,7 +271,7 @@ fn apply_baseline(conn: &mut Connection) -> Result<(), StorageError> {
 
     tracing::info!(
         version = BASELINE_VERSION,
-        "applied squashed logs-only schema baseline"
+        "applied squashed logs-and-traces schema baseline"
     );
     Ok(())
 }

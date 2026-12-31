@@ -1,15 +1,15 @@
 # Data models: diagrams, owners, fidelity
 
-Four models carry OTLP log data through this service. They are different
-contracts with different owners and different rates of change, so they are
-documented separately instead of collapsed into one picture.
+Four models carry OTLP logs and traces data through this service. They are
+different contracts with different owners and different rates of change, so
+they are documented separately instead of collapsed into one picture.
 
 | model | defined in | owner crate | diagram |
 |---|---|---|---|
 | **Wire** — OTLP protobuf messages | `crates/otel-sqlite-ingress/proto/**` | `otel-sqlite-ingress` | [wire.mmd](wire.mmd) |
 | **Domain** — in-memory types | `crates/otel-sqlite-core/src/model/*.rs` | `otel-sqlite-core` | [domain.mmd](domain.mmd) |
-| **Persisted** — tables, view, FTS index | `crates/otel-sqlite-storage/migrations/*.sql` (replayed) | `otel-sqlite-storage` | [schema.mmd](schema.mmd) |
-| **Read contract** — what a reader queries | `logs` view, `logs_fts` | `otel-sqlite-storage` | in [schema.mmd](schema.mmd) |
+| **Persisted** — tables, views, FTS index | `crates/otel-sqlite-storage/migrations/*.sql` (replayed) | `otel-sqlite-storage` | [schema.mmd](schema.mmd) |
+| **Read contract** — what a reader queries | `logs` view, `spans` view, `logs_fts` | `otel-sqlite-storage` | in [schema.mmd](schema.mmd) |
 
 The conversion path between them is [pipeline.mmd](pipeline.mmd); what happens
 to each individual field is [fidelity-matrix.md](fidelity-matrix.md), generated
@@ -78,9 +78,11 @@ and `Resource.entity_refs = 3` all post-date the 1.0 protos.
 Collected while doing the mapping; each is a fact about the current code, not a
 complaint.
 
-1. **`dropped_attributes_count` is only persisted for the log record.** The
-   Resource and InstrumentationScope versions of that field have no column and
-   no counter, so scope- and resource-level drops are invisible to readers.
+1. **`dropped_attributes_count` is persisted for the log record and the span.**
+   The span also persists `dropped_events_count` and `dropped_links_count`.
+   The Resource and InstrumentationScope versions of the field still have no
+   column and no counter, so scope- and resource-level drops are invisible to
+   readers.
 2. **`Resource.entity_refs` is ignored** (Development-status field).
 3. **The two profiling-only string-index fields behave differently.**
    `AnyValue.string_value_strindex` maps to `null` *and* increments
@@ -89,22 +91,27 @@ complaint.
    "treated as absent (`null`)" describes the first and understates the second.
 4. **`flags` is stored as the full 32-bit field.** Per the proto, only bits 0–7
    are trace flags; readers must mask with `LOG_RECORD_FLAGS_TRACE_FLAGS_MASK`
-   or they will read reserved bits as flags.
+   (or `SPAN_FLAGS_TRACE_FLAGS_MASK` on spans) or they will read reserved bits
+   as flags.
 5. **`Severity` is a modeling smell.** The enum is an exact mirror of OTLP
    `SeverityNumber` (0–24) but is *named* Severity, is used as both the numeric
    value and the printed severity text (`as_str`), and `as_str` collapses
    `Trace2`–`Fatal4` onto the six base names, so any rendering loses the
    sub-level the column preserves. The glossary's split into *severity number*
    and *severity text* is exactly the split the type is missing.
-6. **`log_resource` is first-writer-wins.** The id is a SHA-256 over the
-   canonical attribute JSON, so changed attributes produce a *new* resource row,
-   and an unchanged id can never update `service_name`. The same service can
-   therefore appear under several `resource_id`s; the `logs` view (an inner join)
-   still resolves, but a `GROUP BY service_name` over it hides that.
+6. **`resource` is shared and first-writer-wins.** Logs and spans reference the
+   same `resource` row via `resource_id`. The id is a SHA-256 over
+   `service_name`, `host_name`, `schema_url` and the canonical attribute JSON,
+   so changed attributes produce a *new* resource row, and an unchanged id can
+   never update the stored fields. The same service can therefore appear under
+   several `resource_id`s; the `logs` and `spans` views (inner joins) still
+   resolve, but a `GROUP BY service_name` over either hides that. A resource
+   row survives retention/quota cleanup until neither `log_event` nor `span`
+   references it.
 7. **Foreign-key enforcement depends on the connection.** The writer sets
    `PRAGMA foreign_keys = ON` (`storage/src/sqlite.rs`), so `ON DELETE CASCADE`
-   holds for the application. An external `sqlite3` session defaults to `OFF`
-   and will happily orphan `log_event` rows.
+   holds for the application on both `log_event` and `span`. An external
+   `sqlite3` session defaults to `OFF` and will happily orphan child rows.
 
 ## Vocabulary
 
@@ -116,17 +123,24 @@ states the language, not the schema, so the mapping is recorded here instead.
 |---|---|---|
 | Log record | `log_event`, `logs` view | the table says *event*, but `event_name` is nullable, so most rows are plain log records |
 | Event | `event_name` | only records with an event name are events |
-| Resource | `log_resource` | prefixed with the signal |
+| Span | `span`, `spans` view | one row per stored span; events and links live in canonical JSON columns |
+| Span event | `events_json` | ordered JSON array; not individually indexed |
+| Span link | `links_json` | ordered JSON array; not individually indexed |
+| Parent span id | `parent_span_id` | BLOB, NULL for a root span |
+| Span kind | `kind` | numeric OTLP value 0–5 |
+| Status | `status_code`, `status_message` | numeric OTLP status 0–2 plus message |
+| Trace state | `trace_state` | W3C tracestate text, NULL when empty |
+| Resource | `resource` | shared by logs and spans |
 | Attribute | `attributes_json`, `scope_attributes_json` | one canonical JSON object per attribute set, not typed columns |
-| Instrumentation scope | `scope_name`, `scope_version`, `scope_attributes_json`, `scope_schema_url` | "scope" is shorthand for instrumentation scope |
-| Timestamp | `timestamp_ns` | the unit lives in the name |
+| Instrumentation scope | `scope_name`, `scope_version`, `scope_attributes_json`, `scope_schema_url` | "scope" is shorthand for instrumentation scope; denormalized onto `log_event` and `span` |
+| Timestamp | `timestamp_ns`, `start_time_unix_nano`, `end_time_unix_nano` | the unit lives in the name |
 | Observed timestamp | `observed_timestamp_ns` | |
 | Severity number | `severity_number` | |
 | Severity text | `severity_text` | |
 | Body | `body` | text or canonical JSON, never typed |
-| Schema URL | `schema_url`, `scope_schema_url`, `resource_schema_url` | the view renames the resource one |
-| Trace context | `trace_id`, `span_id` | nullable together |
-| Dropped attributes count | `dropped_attributes_count` | record-level only; see finding 1 |
-| Purge | retention deletes rows; no column | |
-| Search index | `logs_fts`, `search_index_state` | derived; the state row records the installed mode and the rebuild cursor |
+| Schema URL | `schema_url`, `scope_schema_url`, `resource_schema_url` | the views rename the resource one |
+| Trace context | `trace_id`, `span_id` | nullable together on log records; span identity on `span` |
+| Dropped attributes count | `dropped_attributes_count` | record- and span-level; see finding 1 |
+| Purge | retention deletes rows per signal; no column | |
+| Search index | `logs_fts`, `search_index_state` | derived log-only index; the state row records the installed mode and the rebuild cursor |
 

@@ -24,8 +24,8 @@ volume (see §4).
 
 Output: `otel-logs.db.<UTC>.bak` (plaintext) or `.otsb` (encrypted) —
 single self-contained rollback-journal file (WAL folded in, no sidecars).
-Verified before success: `integrity_check = ok`, 0 FK violations, row
-counts, schema version, SHA-256.
+Verified before success: `integrity_check = ok`, 0 FK violations, row counts
+including `spans` and shared `resources`, schema version, SHA-256.
 
 ## 2. WAL and sidecar handling
 
@@ -62,9 +62,11 @@ Platform guides: [systemd](backup-systemd.md),
 ## 5. Integrity, encryption, access
 
 `verify` checks `integrity_check`, `foreign_key_check`, row counts
-(`log_event`, `log_resource`, `logs_fts`), the installed search-index
+(`log_events`, `spans`, `resources`, `fts_rows`), the installed search-index
 mode/status, schema stamp, SHA-256. For encrypted backups the hash covers the
-`.otsb` as stored; row/integrity fields describe decrypted contents.
+`.otsb` as stored; row/integrity fields describe decrypted contents. Read-only
+verification and backup stay tolerant of pre-007 databases: resources fall
+back to `log_resource` and a missing `span` table reports zero spans.
 
 Encryption: optional AES-256-GCM. `openssl rand -out /keys/backup.key 32`
 (`0600`, outside data dir); pass `--key-file` to `backup` + `restore`.

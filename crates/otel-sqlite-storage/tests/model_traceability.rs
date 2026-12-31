@@ -73,11 +73,11 @@ const EXCLUDED_MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
-        "wire response envelope; carries no log data to store",
+        "wire response envelope; carries no telemetry data to store",
     ),
     (
         "opentelemetry.proto.collector.logs.v1.ExportLogsPartialSuccess",
-        "partial-success bookkeeping; carries no log data to store",
+        "partial-success bookkeeping; carries no telemetry data to store",
     ),
     (
         "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
@@ -749,7 +749,10 @@ fn short_name(qualified: &str) -> &str {
 /// preview neither. This page embeds the four diagrams as fenced blocks so the
 /// diagrams are visible where people actually read the repository.
 const DIAGRAM_SOURCES: &[(&str, &str)] = &[
-    ("Wire model: how an OTLP logs export nests", "wire.mmd"),
+    (
+        "Wire model: how OTLP logs and traces exports nest",
+        "wire.mmd",
+    ),
     (
         "Domain model: the in-memory types and the module owning each",
         "domain.mmd",
