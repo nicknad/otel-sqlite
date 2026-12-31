@@ -122,8 +122,19 @@ fn validate_maintenance(config: &Config) -> Result<()> {
         MAX_TIMEOUT,
     )?;
     validate_optional_duration_ceiling(
-        "maintenance.purge.retention",
-        config.maintenance.purge.map(|schedule| schedule.retention),
+        "maintenance.purge.retention.logs",
+        config
+            .maintenance
+            .purge
+            .and_then(|schedule| schedule.retention.logs),
+        MAX_RETENTION,
+    )?;
+    validate_optional_duration_ceiling(
+        "maintenance.purge.retention.spans",
+        config
+            .maintenance
+            .purge
+            .and_then(|schedule| schedule.retention.spans),
         MAX_RETENTION,
     )?;
     validate_optional_duration_ceiling(

@@ -25,7 +25,7 @@ use crossbeam_channel::Sender;
 use otel_sqlite_core::model::{AttributeValue, InstrumentationScope, LogRecord, Severity};
 use otel_sqlite_core::storage::{
     BatchOrigin, CheckpointMode, IngestMessage, InsertBatcherConfig, LogChunk, LogWriteBatch,
-    MaintenanceOperation, RecordSegment, SyncMode, WriteBatch, WriteCommand,
+    MaintenanceOperation, PruneWindows, RecordSegment, SyncMode, WriteBatch, WriteCommand,
 };
 use otel_sqlite_core::unix_nano_now;
 use otel_sqlite_storage::{Storage, StorageConfig};
@@ -309,7 +309,10 @@ fn bench_prune(c: &mut Criterion) {
                 pipeline
                     .producer
                     .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-                        Duration::from_secs(3_600),
+                        PruneWindows::new(
+                            Some(Duration::from_secs(3_600)),
+                            Some(Duration::from_secs(3_600)),
+                        ),
                     )))
                     .expect("writer alive");
                 wait_maintenance_run(&pipeline.storage, runs);

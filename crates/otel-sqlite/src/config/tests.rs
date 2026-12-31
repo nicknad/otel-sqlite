@@ -3,7 +3,9 @@ use std::time::Duration;
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use otel_sqlite_core::storage::{CheckpointMode, DurabilityMode, InsertBatcherConfig, SyncMode};
+use otel_sqlite_core::storage::{
+    CheckpointMode, DurabilityMode, InsertBatcherConfig, PruneWindows, SyncMode,
+};
 use otel_sqlite_ingress::{
     AuthConfig, DEFAULT_LISTEN_ADDRESS, DEFAULT_MAPPING_CONCURRENCY,
     DEFAULT_MAX_CONCURRENT_STREAMS, DEFAULT_MAX_RECORDS_PER_REQUEST, DEFAULT_SHUTDOWN_TIMEOUT,
@@ -292,7 +294,10 @@ fn nested_sections_merge_field_wise() {
     assert_eq!(
         config.maintenance.purge,
         Some(PurgeSchedule {
-            retention: Duration::from_secs(7 * 24 * 3_600),
+            retention: PruneWindows::new(
+                Some(Duration::from_secs(7 * 24 * 3_600)),
+                Some(Duration::from_secs(7 * 24 * 3_600)),
+            ),
             interval: Duration::from_secs(15 * 60),
         })
     );
@@ -307,43 +312,63 @@ fn nested_sections_merge_field_wise() {
     assert_eq!(config.watchdog.tick_interval, Duration::from_secs(5));
 }
 
+fn retention_of(toml_text: &str) -> Option<PruneWindows> {
+    let mut config = Config::default();
+    file_config(toml_text)
+        .apply_to(&mut config)
+        .expect("applies");
+    config.maintenance.purge.map(|purge| purge.retention)
+}
+
 #[test]
 fn retention_accepts_uniform_and_table_forms() {
-    // Uniform: one window (also accepts bare seconds).
-    let mut config = Config::default();
-    file_config("[maintenance]\nretention = 60")
-        .apply_to(&mut config)
-        .expect("applies");
+    let uniform = |seconds| {
+        PruneWindows::new(
+            Some(Duration::from_secs(seconds)),
+            Some(Duration::from_secs(seconds)),
+        )
+    };
+
+    // Uniform: one window covers both signals (also accepts bare seconds).
     assert_eq!(
-        config.maintenance.purge.map(|purge| purge.retention),
-        Some(Duration::from_secs(60))
+        retention_of("[maintenance]\nretention = 60"),
+        Some(uniform(60))
     );
 
-    // Table form with the explicit `logs` key.
-    let mut config = Config::default();
-    file_config("[maintenance.retention]\nlogs = \"7d\"")
-        .apply_to(&mut config)
-        .expect("applies");
+    // Table form with one explicit signal inherits that window for the other.
     assert_eq!(
-        config.maintenance.purge.map(|purge| purge.retention),
-        Some(Duration::from_secs(7 * 86_400))
+        retention_of("[maintenance.retention]\nlogs = \"7d\""),
+        Some(uniform(7 * 86_400))
+    );
+    assert_eq!(
+        retention_of("[maintenance.retention]\nspans = \"1h\""),
+        Some(uniform(3_600))
     );
 
-    // Explicit opt-out disables purging.
-    let mut config = Config::default();
-    file_config("[maintenance]\nretention = \"off\"")
-        .apply_to(&mut config)
-        .expect("applies");
-    assert_eq!(config.maintenance.purge, None);
+    // Both signals can be configured independently.
+    assert_eq!(
+        retention_of("[maintenance.retention]\nlogs = \"7d\"\nspans = \"1h\""),
+        Some(PruneWindows::new(
+            Some(Duration::from_secs(7 * 86_400)),
+            Some(Duration::from_secs(3_600)),
+        ))
+    );
+
+    // Explicit opt-out disables purging, either uniformly or per signal.
+    assert_eq!(retention_of("[maintenance]\nretention = \"off\""), None);
+    assert_eq!(
+        retention_of("[maintenance.retention]\nlogs = \"1d\"\nspans = \"off\""),
+        Some(PruneWindows::new(Some(Duration::from_secs(86_400)), None))
+    );
+    assert_eq!(
+        retention_of("[maintenance.retention]\nlogs = \"off\""),
+        None
+    );
 
     // Inline-table form is equivalent to the section form.
-    let mut config = Config::default();
-    file_config("[maintenance]\nretention = { logs = \"1d\" }")
-        .apply_to(&mut config)
-        .expect("applies");
     assert_eq!(
-        config.maintenance.purge.map(|purge| purge.retention),
-        Some(Duration::from_secs(86_400))
+        retention_of("[maintenance]\nretention = { logs = \"1d\", spans = \"off\" }"),
+        Some(PruneWindows::new(Some(Duration::from_secs(86_400)), None))
     );
 
     // The retired metrics key fails with a targeted error.
@@ -383,7 +408,10 @@ fn purge_schedule_semantics() {
     assert_eq!(
         config.maintenance.purge,
         Some(PurgeSchedule {
-            retention: Duration::from_secs(7 * 86_400),
+            retention: PruneWindows::new(
+                Some(Duration::from_secs(7 * 86_400)),
+                Some(Duration::from_secs(7 * 86_400)),
+            ),
             interval: Duration::from_secs(15 * 60),
         })
     );
@@ -396,7 +424,10 @@ fn purge_schedule_semantics() {
     assert_eq!(
         config.maintenance.purge,
         Some(PurgeSchedule {
-            retention: Duration::from_secs(7 * 86_400),
+            retention: PruneWindows::new(
+                Some(Duration::from_secs(7 * 86_400)),
+                Some(Duration::from_secs(7 * 86_400)),
+            ),
             interval: Duration::from_secs(3_600),
         })
     );
@@ -638,7 +669,10 @@ fn validation_rejects_unsafe_or_out_of_range_values() {
         Config {
             maintenance: MaintenanceConfig {
                 purge: Some(PurgeSchedule {
-                    retention: Duration::from_secs(60),
+                    retention: PruneWindows::new(
+                        Some(Duration::from_secs(60)),
+                        Some(Duration::from_secs(60)),
+                    ),
                     interval: Duration::ZERO,
                 }),
                 ..MaintenanceConfig::default()
@@ -652,7 +686,10 @@ fn validation_rejects_unsafe_or_out_of_range_values() {
         Config {
             maintenance: MaintenanceConfig {
                 purge: Some(PurgeSchedule {
-                    retention: MAX_RETENTION + Duration::from_secs(1),
+                    retention: PruneWindows::new(
+                        Some(MAX_RETENTION + Duration::from_secs(1)),
+                        Some(Duration::from_secs(60)),
+                    ),
                     interval: Duration::from_secs(60),
                 }),
                 ..MaintenanceConfig::default()
@@ -826,6 +863,7 @@ fn effective_dump_contains_runtime_values() {
         .expect("maintenance must be a JSON object");
     assert!(maintenance.contains_key("checkpoint_mode"));
     assert!(maintenance.contains_key("retention_ms"));
+    assert!(maintenance.contains_key("retention_spans_ms"));
     let watchdog = value
         .get("watchdog")
         .and_then(serde_json::Value::as_object)
@@ -981,7 +1019,10 @@ fn from_file_overrides_defaults_and_keeps_rest() {
     assert_eq!(config.ingress.shutdown_timeout, Duration::from_secs(45));
     assert_eq!(
         config.maintenance.purge.map(|purge| purge.retention),
-        Some(Duration::from_secs(7 * 86_400))
+        Some(PruneWindows::new(
+            Some(Duration::from_secs(7 * 86_400)),
+            Some(Duration::from_secs(7 * 86_400)),
+        ))
     );
     assert_eq!(config.ingest_queue_capacity, 50_000);
 }

@@ -10,8 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, InstrumentationScope, LogRecord, Resource, Severity};
-use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk};
+use otel_sqlite_core::model::{
+    Attribute, InstrumentationScope, LogRecord, Resource, Severity, SpanKind, SpanRecord,
+    SpanStatus, StatusCode,
+};
+use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk, SpanChunk};
 use otel_sqlite_storage::backup::{self, BackupError};
 use otel_sqlite_storage::{FtsMode, SearchStatus, Storage, StorageConfig, latest_schema_version};
 
@@ -55,6 +58,32 @@ fn sample_message() -> IngestMessage {
     })
 }
 
+fn sample_span_message() -> IngestMessage {
+    IngestMessage::Traces(SpanChunk {
+        origin: BatchOrigin {
+            resource: Some(Resource::new(vec![
+                ("service.name", "checkout").into(),
+                ("retries", 3_i64).into(),
+            ])),
+            schema_url: "https://example.test/schemas".to_owned(),
+        },
+        records: vec![SpanRecord {
+            trace_id: [0xAB; 16],
+            span_id: [0xCD; 8],
+            name: "POST /orders".to_owned(),
+            kind: SpanKind::Server,
+            start_time_unix_nano: 1_000,
+            end_time_unix_nano: 9_000,
+            status: SpanStatus {
+                message: "ok".to_owned(),
+                code: StatusCode::Ok,
+            },
+            ..SpanRecord::default()
+        }],
+        commit_seq: 0,
+    })
+}
+
 /// Builds a migrated, populated database through the real pipeline. Returns
 /// the database path (still on disk after the pipeline joined).
 fn populated_db(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
@@ -74,6 +103,7 @@ fn populated_db(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
     .expect("storage opens");
     sender.send(sample_message()).unwrap();
     sender.send(sample_message()).unwrap();
+    sender.send(sample_span_message()).unwrap();
     sender.send(IngestMessage::Flush).unwrap();
     drop(sender);
     storage.join().expect("storage joins cleanly");
@@ -92,6 +122,7 @@ fn backup_matches_source_and_restores_into_a_clean_directory() {
     let source = backup::verify(&db).unwrap();
     assert_eq!(source.integrity, "ok");
     assert_eq!(source.row_counts.log_events, 4);
+    assert_eq!(source.row_counts.spans, 1);
     let search = source.search.expect("current database has search state");
     assert_eq!(search.mode, FtsMode::Body);
     assert_eq!(search.status, SearchStatus::Ready);
@@ -159,8 +190,15 @@ fn backup_is_consistent_while_ingestion_is_active() {
     let feeder_sender = sender.clone();
     let feeder = std::thread::spawn(move || {
         let started = std::time::Instant::now();
+        let mut tick = 0u64;
         while started.elapsed() < Duration::from_millis(800) {
-            feeder_sender.send(sample_message()).unwrap();
+            let message = if tick.is_multiple_of(2) {
+                sample_message()
+            } else {
+                sample_span_message()
+            };
+            feeder_sender.send(message).unwrap();
+            tick += 1;
             std::thread::sleep(Duration::from_millis(5));
         }
     });
@@ -175,6 +213,7 @@ fn backup_is_consistent_while_ingestion_is_active() {
     );
     assert_eq!(report.verify.foreign_key_violations, 0);
     assert!(report.verify.row_counts.log_events > 0);
+    assert!(report.verify.row_counts.spans > 0);
 
     feeder.join().unwrap();
     drop(sender);
@@ -302,6 +341,7 @@ fn encryption_round_trip_rejects_wrong_key_and_tampering() {
     let clean = dir.path().join("restored");
     let report = backup::restore_into(&encrypted, &clean, Some(&key_path)).unwrap();
     assert_eq!(report.verified_after.row_counts.log_events, 4);
+    assert_eq!(report.verified_after.row_counts.spans, 1);
     assert_eq!(report.verified_after.integrity, "ok");
 }
 
@@ -566,6 +606,41 @@ fn restore_handles_non_otel_sqlite_files() {
         restored.verified_before.sha256, restored.verified_after.sha256,
         "post-copy verification must match the verified backup"
     );
+}
+
+/// Verification and backup must stay read-only tolerant of a pre-007 database:
+/// resources live in `log_resource`, there is no `span` table, and the row
+/// counts report one signal without failing.
+#[test]
+fn verify_and_backup_tolerate_a_pre_007_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let source = dir.path().join("pre007.db");
+    {
+        let mut conn = rusqlite::Connection::open(&source).unwrap();
+        otel_sqlite_storage::migrate_up_to(&mut conn, "006").unwrap();
+        conn.execute_batch(
+            "INSERT INTO log_resource (id, service_name) VALUES ('r', 'checkout');
+             INSERT INTO log_event
+                 (resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body)
+             VALUES ('r', 1000, 1000, 9, 'kept');",
+        )
+        .unwrap();
+    }
+
+    let report = backup::verify(&source).unwrap();
+    assert_eq!(report.integrity, "ok");
+    assert_eq!(report.foreign_key_violations, 0);
+    assert!(report.is_otel_schema);
+    assert_eq!(report.row_counts.log_events, 1);
+    assert_eq!(report.row_counts.resources, 1);
+    assert_eq!(report.row_counts.spans, 0);
+    assert_eq!(report.schema_version.as_deref(), Some("006"));
+
+    let snapshot = dir.path().join("pre007.bak");
+    let backup = backup::backup_to(&source, &snapshot).unwrap();
+    assert_eq!(backup.verify.row_counts, report.row_counts);
+    let restored = backup::restore_into(&snapshot, &dir.path().join("restored"), None).unwrap();
+    assert_eq!(restored.verified_after.row_counts, report.row_counts);
 }
 
 /// The snapshot bytes are what `restore` installs: after copying, re-verifying

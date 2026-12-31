@@ -211,6 +211,13 @@ async fn backup_restore_round_trip_against_the_external_binary() {
         snapshot_rows > 0,
         "online backup must contain rows committed before it started"
     );
+    assert_eq!(
+        report["verify"]["row_counts"]["spans"]
+            .as_i64()
+            .expect("span count in backup report"),
+        0,
+        "log-only load reports an explicit zero span count"
+    );
     let snapshot_path = report["backup"].as_str().expect("backup path in report");
     assert!(
         Path::new(snapshot_path).exists(),
@@ -259,6 +266,11 @@ async fn backup_restore_round_trip_against_the_external_binary() {
     assert_eq!(
         restored_rows, snapshot_rows,
         "restore must contain exactly the snapshot rows"
+    );
+    assert_eq!(
+        restore_report["verified_after"]["row_counts"]["spans"].as_i64(),
+        Some(0),
+        "restore report carries the span count"
     );
     assert_eq!(
         restore_report["verified_after"]["schema_version"],

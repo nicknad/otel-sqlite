@@ -1,6 +1,6 @@
 use std::path::Path;
 
-use otel_sqlite_core::storage::CheckpointMode;
+use otel_sqlite_core::storage::{CheckpointMode, PruneWindows};
 use rusqlite::Connection;
 
 use crate::error::StorageError;
@@ -119,13 +119,14 @@ fn incremental_vacuum(conn: &Connection) -> Result<(), StorageError> {
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PruneReport {
     pub log_events: usize,
+    pub spans: usize,
     /// Dimension rows orphaned by the prune and garbage-collected with it.
     pub resources: usize,
 }
 
 impl PruneReport {
     pub(crate) const fn total(&self) -> usize {
-        self.log_events
+        self.log_events + self.spans
     }
 
     pub(crate) const fn dimensions_removed(&self) -> usize {
@@ -133,14 +134,15 @@ impl PruneReport {
     }
 }
 
-/// Deletes expired log events according to the retention window, then
-/// garbage-collects the resource rows the deletions orphaned.
+/// Deletes expired log events and spans according to their per-signal
+/// retention windows, then garbage-collects the resource rows the deletions
+/// orphaned.
 ///
 /// Deletes run in bounded batches (one transaction per batch) so a large
 /// retention backlog never holds a single giant transaction open: each batch
 /// commits separately and a crash mid-prune resumes cleanly on the next
 /// interval. Orphan-dimension cleanup runs once at the end when anything was
-/// pruned.
+/// pruned. A signal whose window is `None` is left untouched.
 ///
 /// The `logs_fts_ad` trigger removes matching search-index rows together with
 /// each deleted event, so a prune can never leave stale search hits behind.
@@ -148,25 +150,45 @@ impl PruneReport {
 /// `now_unix_nano` is injected so callers control the cutoff clock.
 pub(crate) fn prune(
     conn: &mut Connection,
-    window: std::time::Duration,
+    windows: PruneWindows,
     now_unix_nano: i64,
 ) -> Result<PruneReport, StorageError> {
     let mut report = PruneReport::default();
-
-    let cutoff = retention_cutoff(now_unix_nano, window);
     let batch = PRUNE_BATCH_ROWS as i64;
-    loop {
-        let tx = conn.transaction()?;
-        let deleted = tx.execute(
-            "DELETE FROM log_event WHERE id IN (
-                SELECT id FROM log_event WHERE timestamp_ns < ?1 LIMIT ?2
-             )",
-            rusqlite::params![cutoff, batch],
-        )?;
-        tx.commit()?;
-        report.log_events += deleted;
-        if deleted < PRUNE_BATCH_ROWS {
-            break;
+
+    if let Some(window) = windows.logs {
+        let cutoff = retention_cutoff(now_unix_nano, window);
+        loop {
+            let tx = conn.transaction()?;
+            let deleted = tx.execute(
+                "DELETE FROM log_event WHERE id IN (
+                    SELECT id FROM log_event WHERE timestamp_ns < ?1 LIMIT ?2
+                 )",
+                rusqlite::params![cutoff, batch],
+            )?;
+            tx.commit()?;
+            report.log_events += deleted;
+            if deleted < PRUNE_BATCH_ROWS {
+                break;
+            }
+        }
+    }
+
+    if let Some(window) = windows.spans {
+        let cutoff = retention_cutoff(now_unix_nano, window);
+        loop {
+            let tx = conn.transaction()?;
+            let deleted = tx.execute(
+                "DELETE FROM span WHERE id IN (
+                    SELECT id FROM span WHERE start_time_unix_nano < ?1 LIMIT ?2
+                 )",
+                rusqlite::params![cutoff, batch],
+            )?;
+            tx.commit()?;
+            report.spans += deleted;
+            if deleted < PRUNE_BATCH_ROWS {
+                break;
+            }
         }
     }
 
@@ -206,10 +228,17 @@ fn collect_orphan_dimensions(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct QuotaReport {
     pub log_events: usize,
+    pub spans: usize,
     /// File size before enforcement (bytes).
     pub bytes_before: u64,
     /// File size after enforcement (bytes).
     pub bytes_after: u64,
+}
+
+impl QuotaReport {
+    pub(crate) const fn total(&self) -> usize {
+        self.log_events + self.spans
+    }
 }
 
 /// Maximum eviction rounds per enforcement call. Each round deletes one
@@ -245,9 +274,10 @@ pub(crate) fn enforce_size_quota(
         if file_size(db_path) <= quota_bytes {
             break;
         }
-        let deleted = prune_oldest_batch(conn)?;
-        report.log_events += deleted;
-        if deleted == 0 {
+        let (log_events, spans) = prune_oldest_batch(conn)?;
+        report.log_events += log_events;
+        report.spans += spans;
+        if log_events + spans == 0 {
             break;
         }
         if !try_checkpoint_truncate(conn) {
@@ -258,7 +288,7 @@ pub(crate) fn enforce_size_quota(
             break;
         }
     }
-    if report.log_events > 0 {
+    if report.total() > 0 {
         let tx = conn.transaction()?;
         let mut sweep = PruneReport::default();
         collect_orphan_dimensions(&tx, &mut sweep)?;
@@ -312,26 +342,63 @@ pub(crate) fn database_bytes(db_path: &Path) -> u64 {
     )))
 }
 
-/// Deletes one bounded batch of the oldest log events (oldest-first by event
-/// timestamp, using the existing timestamp index). Returns the number of
-/// events deleted by this batch.
-fn prune_oldest_batch(conn: &mut Connection) -> Result<usize, StorageError> {
+/// Maximum ids bound into one `DELETE ... IN (...)` statement. Keeps the
+/// placeholder count well below SQLite's variable limit.
+const DELETE_ID_CHUNK: usize = 500;
+
+/// Deletes one bounded batch of the oldest rows across both signals, ordered
+/// by each row's time column (`timestamp_ns` for logs,
+/// `start_time_unix_nano` for spans). Returns `(log_events, spans)` deleted by
+/// this batch.
+fn prune_oldest_batch(conn: &mut Connection) -> Result<(usize, usize), StorageError> {
     let batch = PRUNE_BATCH_ROWS as i64;
     let tx = conn.transaction()?;
-    let logs = tx.execute(
-        "DELETE FROM log_event WHERE id IN (
-            SELECT id FROM log_event ORDER BY timestamp_ns ASC LIMIT ?1
-         )",
-        [batch],
-    )?;
+    let mut log_ids = Vec::new();
+    let mut span_ids = Vec::new();
+    {
+        let mut statement = tx.prepare(
+            "SELECT id, is_span FROM (
+                SELECT id, timestamp_ns AS ts, 0 AS is_span FROM log_event
+                UNION ALL
+                SELECT id, start_time_unix_nano AS ts, 1 AS is_span FROM span
+             ) ORDER BY ts ASC, is_span ASC, id ASC LIMIT ?1",
+        )?;
+        let mut rows = statement.query([batch])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let is_span: i64 = row.get(1)?;
+            if is_span == 0 {
+                log_ids.push(id);
+            } else {
+                span_ids.push(id);
+            }
+        }
+    }
+    let log_events = delete_ids(&tx, "log_event", &log_ids)?;
+    let spans = delete_ids(&tx, "span", &span_ids)?;
     tx.commit()?;
-    Ok(logs)
+    Ok((log_events, spans))
+}
+
+fn delete_ids(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    ids: &[i64],
+) -> Result<usize, StorageError> {
+    let mut deleted = 0;
+    for chunk in ids.chunks(DELETE_ID_CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("DELETE FROM {table} WHERE id IN ({placeholders})");
+        deleted += tx.execute(&sql, rusqlite::params_from_iter(chunk.iter().copied()))?;
+    }
+    Ok(deleted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use otel_sqlite_core::storage::SyncMode;
+    use std::time::Duration;
 
     /// Seeds 6000 log events for quota tests.
     fn seed_logs(conn: &mut Connection, resource_id: &str, count: i64) {
@@ -358,6 +425,236 @@ mod tests {
     fn remaining_logs(conn: &Connection) -> i64 {
         conn.query_row("SELECT COUNT(*) FROM log_event", [], |row| row.get(0))
             .expect("count")
+    }
+
+    fn remaining_spans(conn: &Connection) -> i64 {
+        conn.query_row("SELECT COUNT(*) FROM span", [], |row| row.get(0))
+            .expect("count")
+    }
+
+    fn seed_span(conn: &mut Connection, resource_id: &str, name: &str, start_time_unix_nano: i64) {
+        conn.execute(
+            "INSERT OR IGNORE INTO resource (id, service_name) VALUES (?1, 'svc')",
+            [resource_id],
+        )
+        .expect("insert resource");
+        conn.execute(
+            "INSERT INTO span (resource_id, name, start_time_unix_nano, end_time_unix_nano)
+             VALUES (?1, ?2, ?3, ?4)",
+            rusqlite::params![
+                resource_id,
+                name,
+                start_time_unix_nano,
+                start_time_unix_nano + 1_000
+            ],
+        )
+        .expect("insert span");
+    }
+
+    const SECOND_NS: i64 = 1_000_000_000;
+
+    #[test]
+    fn prune_uses_distinct_per_signal_windows() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("prune.db");
+        let mut conn = crate::sqlite::open(&path, SyncMode::default()).expect("open");
+        crate::migration::migrate(&mut conn).expect("migrate");
+        let now = 1_000_000 * SECOND_NS;
+
+        conn.execute(
+            "INSERT INTO resource (id, service_name) VALUES ('r', 'svc')",
+            [],
+        )
+        .expect("seed resource");
+        conn.execute(
+            "INSERT INTO log_event (
+                resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body
+             ) VALUES (?1, ?2, ?2, 9, 'old-log')",
+            rusqlite::params!["r", now - 200 * SECOND_NS],
+        )
+        .expect("insert old log");
+        conn.execute(
+            "INSERT INTO log_event (
+                resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body
+             ) VALUES (?1, ?2, ?2, 9, 'fresh-log')",
+            rusqlite::params!["r", now - 50 * SECOND_NS],
+        )
+        .expect("insert fresh log");
+        seed_span(&mut conn, "r", "old-span", now - 20 * SECOND_NS);
+        seed_span(&mut conn, "r", "fresh-span", now - 5 * SECOND_NS);
+
+        let report = prune(
+            &mut conn,
+            PruneWindows::new(
+                Some(Duration::from_secs(100)),
+                Some(Duration::from_secs(10)),
+            ),
+            now,
+        )
+        .expect("prune");
+        assert_eq!(report.log_events, 1);
+        assert_eq!(report.spans, 1);
+        assert_eq!(remaining_logs(&conn), 1);
+        assert_eq!(remaining_spans(&conn), 1);
+        let surviving_log: String = conn
+            .query_row("SELECT body FROM log_event", [], |row| row.get(0))
+            .expect("surviving log");
+        assert_eq!(surviving_log, "fresh-log");
+        let surviving_span: String = conn
+            .query_row("SELECT name FROM span", [], |row| row.get(0))
+            .expect("surviving span");
+        assert_eq!(surviving_span, "fresh-span");
+    }
+
+    #[test]
+    fn prune_disabled_signal_is_left_untouched() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("prune-off.db");
+        let mut conn = crate::sqlite::open(&path, SyncMode::default()).expect("open");
+        crate::migration::migrate(&mut conn).expect("migrate");
+        let now = 1_000_000 * SECOND_NS;
+
+        seed_logs(&mut conn, "r", 1);
+        seed_span(&mut conn, "r", "ancient-span", 1);
+
+        let report = prune(
+            &mut conn,
+            PruneWindows::new(None, Some(Duration::from_secs(1))),
+            now,
+        )
+        .expect("prune");
+        assert_eq!(report.log_events, 0);
+        assert_eq!(report.spans, 1);
+        assert_eq!(remaining_logs(&conn), 1, "disabled logs window keeps logs");
+        assert_eq!(remaining_spans(&conn), 0);
+    }
+
+    #[test]
+    fn shared_resource_survives_until_both_signal_references_are_pruned() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("shared-resource.db");
+        let mut conn = crate::sqlite::open(&path, SyncMode::default()).expect("open");
+        crate::migration::migrate(&mut conn).expect("migrate");
+        let now = 1_000_000 * SECOND_NS;
+
+        conn.execute(
+            "INSERT INTO resource (id, service_name) VALUES ('shared', 'shared-svc'),
+                    ('logs-only', 'logs-svc')",
+            [],
+        )
+        .expect("seed resources");
+        for resource in ["shared", "logs-only"] {
+            conn.execute(
+                "INSERT INTO log_event (
+                    resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body
+                 ) VALUES (?1, 1, 1, 9, 'old')",
+                [resource],
+            )
+            .expect("insert old log");
+        }
+        seed_span(&mut conn, "shared", "fresh-span", now - SECOND_NS);
+
+        let first = prune(
+            &mut conn,
+            PruneWindows::new(Some(Duration::from_secs(1)), None),
+            now,
+        )
+        .expect("prune logs");
+        assert_eq!(first.log_events, 2);
+        assert_eq!(first.resources, 1, "only the log-only resource is orphaned");
+        let resources: Vec<String> = conn
+            .prepare("SELECT id FROM resource ORDER BY id")
+            .expect("prepare")
+            .query_map([], |row| row.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("collect");
+        assert_eq!(resources, vec!["shared"]);
+
+        let second = prune(
+            &mut conn,
+            PruneWindows::new(None, Some(Duration::from_secs(1))),
+            now + 10 * SECOND_NS,
+        )
+        .expect("prune spans");
+        assert_eq!(second.spans, 1);
+        assert_eq!(second.resources, 1, "the span's resource is now orphaned");
+        let remaining_resources: i64 = conn
+            .query_row("SELECT COUNT(*) FROM resource", [], |row| row.get(0))
+            .expect("count resources");
+        assert_eq!(remaining_resources, 0);
+    }
+
+    /// Quota eviction must pick the oldest rows across *both* signal tables by
+    /// their time columns, leave the newest telemetry behind, and stop once the
+    /// file fits.
+    #[test]
+    fn quota_eviction_interleaves_logs_and_spans_by_time() {
+        let dir = tempfile::tempdir().expect("tmpdir");
+        let path = dir.path().join("quota-mixed.db");
+        let mut conn = crate::sqlite::open(&path, SyncMode::default()).expect("open");
+        crate::migration::migrate(&mut conn).expect("migrate");
+        conn.execute(
+            "INSERT INTO resource (id, service_name) VALUES ('r', 'svc')",
+            [],
+        )
+        .expect("seed resource");
+        {
+            let tx = conn.transaction().expect("transaction");
+            for i in 0..3_000i64 {
+                tx.execute(
+                    "INSERT INTO log_event (
+                        resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body
+                     ) VALUES ('r', ?1, ?1, 9, ?2)",
+                    rusqlite::params![i * 2, format!("log-{i}")],
+                )
+                .expect("insert log");
+                tx.execute(
+                    "INSERT INTO span (
+                        resource_id, name, start_time_unix_nano, end_time_unix_nano
+                     ) VALUES ('r', ?1, ?2, ?2)",
+                    rusqlite::params![format!("span-{i}"), i * 2 + 1],
+                )
+                .expect("insert span");
+            }
+            tx.commit().expect("commit");
+        }
+        checkpoint(&conn, CheckpointMode::Truncate).expect("checkpoint");
+        let size = file_size(&path);
+        let quota = size.saturating_sub(16 * 1024);
+
+        let report = enforce_size_quota(&mut conn, &path, quota).expect("enforce quota");
+
+        assert!(
+            report.total() > 0,
+            "over-budget database must evict rows across both signals"
+        );
+        assert!(
+            remaining_logs(&conn) > 0 && remaining_spans(&conn) > 0,
+            "eviction must keep the newest rows of both signals and stop at budget"
+        );
+        let oldest_log: i64 = conn
+            .query_row("SELECT MIN(timestamp_ns) FROM log_event", [], |row| {
+                row.get(0)
+            })
+            .expect("min log time");
+        let oldest_span: i64 = conn
+            .query_row("SELECT MIN(start_time_unix_nano) FROM span", [], |row| {
+                row.get(0)
+            })
+            .expect("min span time");
+        assert!(
+            oldest_log >= 5_000,
+            "oldest log survived eviction: {oldest_log}"
+        );
+        assert!(
+            oldest_span >= 5_000,
+            "oldest span survived eviction: {oldest_span}"
+        );
+        assert!(
+            report.bytes_after < report.bytes_before,
+            "quota enforcement must reclaim file space"
+        );
     }
 
     /// Regression guard for the quota loop: `DELETE` alone never shrinks the

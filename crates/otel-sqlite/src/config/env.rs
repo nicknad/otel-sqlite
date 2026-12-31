@@ -411,7 +411,13 @@ mod tests {
             .purge
             .as_ref()
             .expect("retention enables purging");
-        assert_eq!(purge.retention, Duration::from_secs(7 * 24 * 60 * 60));
+        assert_eq!(
+            purge.retention,
+            otel_sqlite_core::storage::PruneWindows::new(
+                Some(Duration::from_secs(7 * 24 * 60 * 60)),
+                Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            )
+        );
         assert_eq!(config.watchdog.queue_pressure_ratio, 0.5);
         assert!(config.watchdog.halt_on_unhealthy);
         assert_eq!(config.metrics_address, None);

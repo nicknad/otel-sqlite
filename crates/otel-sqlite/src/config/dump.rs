@@ -7,10 +7,12 @@ use otel_sqlite_runtime::{MaintenanceConfig, WatchdogConfig};
 pub(crate) fn maintenance_dump(config: &MaintenanceConfig) -> serde_json::Value {
     let ms = |duration: &Option<Duration>| duration.map(|value| value.as_millis());
     let purge = config.purge;
-    let retention = purge.map(|schedule| schedule.retention);
+    let retention_logs = purge.and_then(|schedule| schedule.retention.logs);
+    let retention_spans = purge.and_then(|schedule| schedule.retention.spans);
     let purge_interval = purge.map(|schedule| schedule.interval);
     serde_json::json!({
-        "retention_ms": ms(&retention),
+        "retention_ms": ms(&retention_logs),
+        "retention_spans_ms": ms(&retention_spans),
         "purge_interval_ms": ms(&purge_interval),
         "checkpoint_interval_ms": ms(&config.checkpoint_interval),
         "checkpoint_mode": config.checkpoint_mode.as_str().to_ascii_lowercase(),

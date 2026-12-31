@@ -11,6 +11,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use otel_sqlite_core::storage::PruneWindows;
 use otel_sqlite_e2e::db;
 use otel_sqlite_e2e::metrics::TelemetryHandle;
 use otel_sqlite_e2e::params::{Overrides, RunContext};
@@ -157,7 +158,10 @@ async fn maintenance_purge_cadence_runs_through_the_real_assembly() {
     let policy = RuntimePolicy {
         maintenance: MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(3_600),
+                retention: PruneWindows::new(
+                    Some(Duration::from_secs(3_600)),
+                    Some(Duration::from_secs(3_600)),
+                ),
                 interval: Duration::from_millis(250),
             }),
             ..MaintenanceConfig::default()

@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use anyhow::{Result, bail};
-use otel_sqlite_core::storage::CheckpointMode;
+use otel_sqlite_core::storage::{CheckpointMode, PruneWindows};
 use otel_sqlite_runtime::{MaintenanceConfig, PurgeSchedule};
 use serde::Deserialize;
 
@@ -34,7 +34,7 @@ impl MaintenanceSection {
             Some(RawDuration::Disabled) => None,
             None => Some(DEFAULT_PURGE_INTERVAL),
         };
-        config.purge = match (retention, interval) {
+        config.purge = match (retention.filter(|windows| !windows.is_empty()), interval) {
             (Some(retention), Some(interval)) => Some(PurgeSchedule {
                 retention,
                 interval,
@@ -64,34 +64,62 @@ impl MaintenanceSection {
 
 /// Retention window as written in the config file.
 ///
-/// One uniform window covers log events:
+/// One uniform window covers both logs and spans:
 ///
 /// ```toml
 /// [maintenance]
 /// retention = "7d"
 /// ```
 ///
-/// Alternatively, the table form names the signal explicitly:
+/// Alternatively, the table form names each signal explicitly:
 ///
 /// ```toml
 /// [maintenance.retention]
 /// logs = "7d"
+/// spans = "24h"
 /// ```
 ///
-/// The raw TOML value is resolved in [`resolve_retention`] so an unknown key
-/// in the table form (`metris = "24h"`) produces a named error instead of an
-/// untagged-enum type mismatch. The retired `metrics` key is rejected with an
-/// explicit explanation.
+/// An omitted signal inherits the other signal's explicit window, and
+/// `"off"` disables purging for that signal. The raw TOML value is resolved in
+/// [`resolve_retention`] so an unknown key in the table form
+/// (`metris = "24h"`) produces a named error instead of an untagged-enum type
+/// mismatch. The retired `metrics` key is rejected with an explicit
+/// explanation.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RetentionSection {
     logs: Option<RawDuration>,
+    spans: Option<RawDuration>,
     /// Removed together with the OTLP metrics signal; only accepted here to
     /// emit a targeted error instead of a generic unknown-field message.
     metrics: Option<toml::Value>,
 }
 
-pub(crate) fn resolve_retention(raw: Option<toml::Value>) -> Result<Option<Duration>> {
+#[derive(Debug, Clone, Copy)]
+enum ConfiguredWindow {
+    Absent,
+    Disabled,
+    Enabled(Duration),
+}
+
+impl ConfiguredWindow {
+    fn from_raw(raw: Option<RawDuration>) -> Self {
+        match raw {
+            None => Self::Absent,
+            Some(RawDuration::Enabled(window)) => Self::Enabled(window),
+            Some(RawDuration::Disabled) => Self::Disabled,
+        }
+    }
+
+    fn value(self) -> Option<Duration> {
+        match self {
+            Self::Enabled(window) => Some(window),
+            Self::Absent | Self::Disabled => None,
+        }
+    }
+}
+
+pub(crate) fn resolve_retention(raw: Option<toml::Value>) -> Result<Option<PruneWindows>> {
     let Some(raw) = raw else { return Ok(None) };
     if matches!(raw, toml::Value::Table(_)) {
         let retention: RetentionSection = raw.try_into().map_err(|error| {
@@ -100,18 +128,25 @@ pub(crate) fn resolve_retention(raw: Option<toml::Value>) -> Result<Option<Durat
         if retention.metrics.is_some() {
             bail!(
                 "maintenance.retention.metrics is no longer supported: the OTLP metrics \
-                 signal was removed; use `logs` (or a single uniform window) instead"
+                 signal was removed; use `logs`/`spans` (or a single uniform window) instead"
             );
         }
-        return Ok(match retention.logs {
-            Some(RawDuration::Enabled(window)) => Some(window),
-            Some(RawDuration::Disabled) | None => None,
-        });
+        let logs = ConfiguredWindow::from_raw(retention.logs);
+        let spans = ConfiguredWindow::from_raw(retention.spans);
+        let windows = match (logs, spans) {
+            (ConfiguredWindow::Absent, ConfiguredWindow::Absent) => return Ok(None),
+            (ConfiguredWindow::Absent, other) | (other, ConfiguredWindow::Absent) => {
+                let value = other.value();
+                PruneWindows::new(value, value)
+            }
+            (logs, spans) => PruneWindows::new(logs.value(), spans.value()),
+        };
+        return Ok((!windows.is_empty()).then_some(windows));
     }
     let window = RawDuration::deserialize(raw)
         .map_err(|error| anyhow::anyhow!("invalid retention window: {error}"))?;
     Ok(match window {
-        RawDuration::Enabled(window) => Some(window),
+        RawDuration::Enabled(window) => Some(PruneWindows::new(Some(window), Some(window))),
         RawDuration::Disabled => None,
     })
 }

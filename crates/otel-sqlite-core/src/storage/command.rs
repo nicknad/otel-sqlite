@@ -256,19 +256,42 @@ impl fmt::Display for CheckpointMode {
     }
 }
 
+/// Per-signal age windows for one prune pass.
+///
+/// `None` disables pruning for that signal; the two signals are independent so
+/// one can be retained longer than the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneWindows {
+    pub logs: Option<Duration>,
+    pub spans: Option<Duration>,
+}
+
+impl PruneWindows {
+    #[must_use]
+    pub const fn new(logs: Option<Duration>, spans: Option<Duration>) -> Self {
+        Self { logs, spans }
+    }
+
+    /// True when neither signal has an enabled retention window.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.logs.is_none() && self.spans.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceOperation {
     Analyze,
     Checkpoint(CheckpointMode),
     Vacuum,
     RebuildFts,
-    /// Age-based prune of log events.
+    /// Age-based prune of log events and spans with per-signal windows.
     ///
-    /// The SQLite writer interprets the window at execution time (cutoff =
+    /// The SQLite writer interprets the windows at execution time (cutoff =
     /// now − window), so a long-queued prune never deletes data newer than
-    /// the configured window. Disabled pruning is represented by not
-    /// scheduling the operation at all.
-    Prune(Duration),
+    /// the configured window. Disabled pruning is represented by `None` for
+    /// that signal (or by not scheduling the operation at all).
+    Prune(PruneWindows),
 }
 
 impl MaintenanceOperation {
@@ -339,7 +362,11 @@ mod tests {
             "optimize"
         );
         assert_eq!(
-            WriteCommand::Maintenance(MaintenanceOperation::Prune(Duration::from_secs(1))).kind(),
+            WriteCommand::Maintenance(MaintenanceOperation::Prune(PruneWindows::new(
+                Some(Duration::from_secs(1)),
+                None,
+            )))
+            .kind(),
             "purge"
         );
     }
@@ -423,7 +450,10 @@ mod tests {
         assert!(MaintenanceOperation::Checkpoint(CheckpointMode::Full).is_heavy());
         assert!(MaintenanceOperation::Vacuum.is_heavy());
         assert!(MaintenanceOperation::RebuildFts.is_heavy());
-        assert!(MaintenanceOperation::Prune(Duration::from_secs(1)).is_heavy());
+        assert!(
+            MaintenanceOperation::Prune(PruneWindows::new(Some(Duration::from_secs(1)), None,))
+                .is_heavy()
+        );
     }
 
     #[test]

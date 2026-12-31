@@ -441,15 +441,22 @@ fn run_maintenance(
                 return Ok(());
             }
         }
-        MaintenanceOperation::Prune(window) => {
-            let report = maintenance::prune(conn, window, unix_nano_now())?;
+        MaintenanceOperation::Prune(windows) => {
+            let report = maintenance::prune(conn, windows, unix_nano_now())?;
             if report.total() > 0 {
-                ::metrics::counter!("storage_records_pruned_total", "table" => "log_event")
-                    .increment(report.log_events as u64);
+                if report.log_events > 0 {
+                    ::metrics::counter!("storage_records_pruned_total", "table" => "log_event")
+                        .increment(report.log_events as u64);
+                }
+                if report.spans > 0 {
+                    ::metrics::counter!("storage_records_pruned_total", "table" => "span")
+                        .increment(report.spans as u64);
+                }
                 ::metrics::counter!("storage_dimensions_pruned_total")
                     .increment(report.dimensions_removed() as u64);
                 tracing::info!(
                     log_events = report.log_events,
+                    spans = report.spans,
                     orphaned_resources = report.resources,
                     "retention prune applied"
                 );
@@ -460,6 +467,7 @@ fn run_maintenance(
                 // waiting for the next periodic tick.
                 tracing::info!(
                     log_events = report.log_events,
+                    spans = report.spans,
                     "large prune: refreshing planner statistics"
                 );
                 maintenance::analyze(conn)?;
@@ -500,6 +508,7 @@ fn enforce_quota(
                 bytes_before = report.bytes_before,
                 bytes_after = report.bytes_after,
                 log_events = report.log_events,
+                spans = report.spans,
                 "database over size quota; evicted oldest rows",
             );
         }

@@ -9,7 +9,7 @@ use otel_sqlite_core::model::{
     Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
 };
 use otel_sqlite_core::storage::{
-    BatchOrigin, IngestMessage, LogChunk, MaintenanceOperation, WriteCommand,
+    BatchOrigin, IngestMessage, LogChunk, MaintenanceOperation, PruneWindows, WriteCommand,
 };
 use otel_sqlite_storage::{FtsMode, Storage, StorageConfig, StorageError};
 use rusqlite::Connection;
@@ -206,7 +206,7 @@ fn log_search_index_tracks_inserts_and_prunes_without_rebuild()
         storage
             .producer()
             .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-                Duration::from_secs(1),
+                PruneWindows::new(Some(Duration::from_secs(1)), Some(Duration::from_secs(1))),
             )))?;
         drop(sender);
         storage.join()?;
@@ -538,7 +538,10 @@ fn retention_prunes_logs_collects_orphans_and_leaves_no_fts_ghosts()
     storage
         .producer()
         .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-            Duration::from_secs(1),
+            PruneWindows::new(
+                Some(Duration::from_secs(3_600)),
+                Some(Duration::from_secs(3_600)),
+            ),
         )))?;
     drop(sender);
     storage.join()?;
