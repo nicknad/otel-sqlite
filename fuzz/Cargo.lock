@@ -606,7 +606,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "otel-sqlite-core"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -628,7 +628,7 @@ dependencies = [
 
 [[package]]
 name = "otel-sqlite-ingress"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "crossbeam-channel",
  "metrics",
