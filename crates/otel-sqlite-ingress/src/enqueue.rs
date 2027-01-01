@@ -27,9 +27,10 @@
 
 use std::time::Instant;
 
-use otel_sqlite_core::storage::{CommitLedger, IngestMessage, LogChunk};
+use otel_sqlite_core::storage::{CommitLedger, IngestMessage, LogChunk, SpanChunk};
 
 use crate::error::IngressError;
+use crate::mapping::Signal;
 use crate::{IngestSender, SendFailure};
 
 #[derive(Debug, Clone, Default)]
@@ -66,21 +67,45 @@ pub(crate) fn ensure_chunks_fit(chunks: usize, capacity: usize) -> Result<(), In
     Ok(())
 }
 
-/// Hands mapped log chunks to the storage insert batcher through the bounded
-/// input channel.
-///
-/// All-or-nothing: if every chunk cannot be admitted, the whole request is
-/// rejected (`accepted = 0`, `rejected = total`, no ticket) without issuing
-/// any durability tickets. On success the chunks are enqueued in order
-/// under one admission reservation, so no other producer can interleave.
-///
-/// Returns [`IngressError::Mapping`] when the request maps to more chunks than
-/// the queue's total capacity: no retry could ever fit, so the caller must
-/// answer with a permanent error instead of `UNAVAILABLE`.
-pub(crate) fn enqueue(
+trait Chunk: Sized {
+    fn record_count(&self) -> usize;
+    fn set_commit_seq(&mut self, ticket: u64);
+    fn into_message(self) -> IngestMessage;
+}
+
+impl Chunk for LogChunk {
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn set_commit_seq(&mut self, ticket: u64) {
+        self.commit_seq = ticket;
+    }
+
+    fn into_message(self) -> IngestMessage {
+        IngestMessage::Logs(self)
+    }
+}
+
+impl Chunk for SpanChunk {
+    fn record_count(&self) -> usize {
+        self.records.len()
+    }
+
+    fn set_commit_seq(&mut self, ticket: u64) {
+        self.commit_seq = ticket;
+    }
+
+    fn into_message(self) -> IngestMessage {
+        IngestMessage::Traces(self)
+    }
+}
+
+fn enqueue_chunks<C: Chunk>(
     queue: &IngestSender,
     ledger: &CommitLedger,
-    work: Vec<LogChunk>,
+    work: Vec<C>,
+    signal: Signal,
 ) -> Result<EnqueueOutcome, IngressError> {
     if work.is_empty() {
         return Ok(EnqueueOutcome::default());
@@ -88,7 +113,7 @@ pub(crate) fn enqueue(
 
     ensure_chunks_fit(work.len(), queue.capacity())?;
 
-    let total_records: u64 = work.iter().map(|chunk| chunk.records.len() as u64).sum();
+    let total_records: u64 = work.iter().map(|chunk| chunk.record_count() as u64).sum();
     let mut outcome = EnqueueOutcome {
         total_records,
         ..EnqueueOutcome::default()
@@ -96,7 +121,11 @@ pub(crate) fn enqueue(
 
     let Ok(guard) = queue.reserve(work.len()) else {
         outcome.rejected = total_records;
-        ::metrics::counter!("ingress_queue_full_total", "signal" => "logs").increment(1);
+        ::metrics::counter!(
+            "ingress_queue_full_total",
+            "signal" => signal.as_str()
+        )
+        .increment(1);
         return Ok(outcome);
     };
 
@@ -108,14 +137,14 @@ pub(crate) fn enqueue(
     let mut samples: Vec<(u64, f64)> = Vec::with_capacity(work.len());
     let mut peak_depth = 0usize;
     for mut chunk in work {
-        let records = chunk.records.len() as u64;
+        let records = chunk.record_count() as u64;
         let started = Instant::now();
         let ticket = ledger.issue();
-        chunk.commit_seq = ticket;
+        chunk.set_commit_seq(ticket);
         // The admission gate is held, so no other producer can consume a
         // reserved slot; the consumer can only drain. This send therefore
         // succeeds unless the storage side disconnected.
-        if let Err(error) = guard.try_send(IngestMessage::Logs(chunk)) {
+        if let Err(error) = guard.try_send(chunk.into_message()) {
             // `Full` is impossible here: `reserve` checked room for every
             // chunk and no other producer can interleave. Keep the assertion
             // so a broken admission invariant fails loudly in debug builds.
@@ -143,12 +172,49 @@ pub(crate) fn enqueue(
     drop(guard);
 
     for (records, elapsed) in samples {
-        ::metrics::histogram!("ingress_batch_size", "signal" => "logs").record(records as f64);
-        ::metrics::histogram!("ingress_enqueue_duration", "signal" => "logs").record(elapsed);
+        ::metrics::histogram!(
+            "ingress_batch_size",
+            "signal" => signal.as_str()
+        )
+        .record(records as f64);
+        ::metrics::histogram!(
+            "ingress_enqueue_duration",
+            "signal" => signal.as_str()
+        )
+        .record(elapsed);
     }
-    ::metrics::gauge!("ingress_queue_depth", "signal" => "logs").set(peak_depth as f64);
+    ::metrics::gauge!("ingress_queue_depth", "signal" => signal.as_str()).set(peak_depth as f64);
 
     Ok(outcome)
+}
+
+/// Hands mapped log chunks to the storage insert batcher through the bounded
+/// input channel.
+///
+/// All-or-nothing: if every chunk cannot be admitted, the whole request is
+/// rejected (`accepted = 0`, `rejected = total`, no ticket) without issuing
+/// any durability tickets. On success the chunks are enqueued in order
+/// under one admission reservation, so no other producer can interleave.
+///
+/// Returns [`IngressError::Mapping`] when the request maps to more chunks than
+/// the queue's total capacity: no retry could ever fit, so the caller must
+/// answer with a permanent error instead of `UNAVAILABLE`.
+pub(crate) fn enqueue(
+    queue: &IngestSender,
+    ledger: &CommitLedger,
+    work: Vec<LogChunk>,
+) -> Result<EnqueueOutcome, IngressError> {
+    enqueue_chunks(queue, ledger, work, Signal::Logs)
+}
+
+/// Hands mapped spans to the shared ingest queue under the same all-or-nothing
+/// admission and durability-ticket contract as [`enqueue`].
+pub(crate) fn enqueue_traces(
+    queue: &IngestSender,
+    ledger: &CommitLedger,
+    work: Vec<SpanChunk>,
+) -> Result<EnqueueOutcome, IngressError> {
+    enqueue_chunks(queue, ledger, work, Signal::Traces)
 }
 
 #[cfg(test)]

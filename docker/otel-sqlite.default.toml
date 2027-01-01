@@ -4,7 +4,7 @@
 # metal). This image overlay makes `docker run` with zero flags work: OTLP on
 # all interfaces, so `-p 4317:4317` reaches the sink.
 #
-# Cleartext: anyone who can reach the container can send logs. Keep it on an
+# Cleartext: anyone who can reach the container can send logs and spans. Keep it on an
 # isolated/trusted network, or bring [tls] (and optionally [auth]) via
 # OTEL_SQLITE_* environment variables or a mounted config - see
 # docs/operations/docker.md - or front it with a TLS-terminating proxy.

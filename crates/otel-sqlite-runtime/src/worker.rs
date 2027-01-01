@@ -124,7 +124,9 @@ fn run(sink: Sender<WriteCommand>, config: MaintenanceConfig, shutdown: Receiver
 mod tests {
     use std::time::Duration;
 
-    use otel_sqlite_core::storage::{CheckpointMode, MaintenanceOperation, WriteCommand};
+    use otel_sqlite_core::storage::{
+        CheckpointMode, MaintenanceOperation, PruneWindows, WriteCommand,
+    };
     use otel_sqlite_test_support::wait_until;
 
     use super::*;
@@ -133,7 +135,10 @@ mod tests {
     fn config(purge_interval: Option<Duration>) -> MaintenanceConfig {
         MaintenanceConfig {
             purge: purge_interval.map(|interval| PurgeSchedule {
-                retention: Duration::from_secs(60),
+                retention: PruneWindows::new(
+                    Some(Duration::from_secs(60)),
+                    Some(Duration::from_secs(60)),
+                ),
                 interval,
             }),
             checkpoint_interval: None,
@@ -170,7 +175,13 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(prunes.first(), Some(&Duration::from_secs(60)));
+        assert_eq!(
+            prunes.first(),
+            Some(&PruneWindows::new(
+                Some(Duration::from_secs(60)),
+                Some(Duration::from_secs(60)),
+            ))
+        );
     }
 
     #[test]

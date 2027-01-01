@@ -42,7 +42,7 @@ use crate::migration;
 use crate::search::{RebuildStep, SearchIndex};
 use crate::sqlite;
 use crate::stats::WriterStats;
-use crate::transaction_group::{self, LingerWindow, Pull, PullMode, collect_group};
+use crate::transaction_group::{self, InsertBatch, LingerWindow, Pull, PullMode, collect_group};
 
 /// Search-index work done while the command queue is idle.
 const SEARCH_REBUILD_IDLE_ROWS: usize = 2_000;
@@ -260,52 +260,87 @@ fn execute_next(
     checkpoints: &mut CheckpointTracker,
 ) -> Result<u64, StorageError> {
     match command {
-        WriteCommand::InsertLogs(batch) => {
-            // Allocation-phase attribution for the whole in-transaction span:
-            // group collection, row prep, bind/step/commit. Dead code unless
-            // the non-default `alloc-instrument` feature is enabled.
-            #[cfg(feature = "alloc-instrument")]
-            let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
-                otel_sqlite_test_support::alloc_instrument::Phase::WriterTxn,
-            );
-            let linger = LingerWindow::armed(config.group_commit_linger);
-            let (group, boundary) = collect_group(batch, group_budget, linger, |mode| match mode {
-                PullMode::Drain => match receiver.try_recv() {
-                    Ok(WriteCommand::InsertLogs(batch)) => Pull::Insert(batch),
-                    Ok(other) => Pull::Boundary(other),
-                    Err(TryRecvError::Empty) => Pull::Empty,
-                    Err(TryRecvError::Disconnected) => Pull::Disconnected,
-                },
-                PullMode::Await(remaining) => match receiver.recv_timeout(remaining) {
-                    Ok(WriteCommand::InsertLogs(batch)) => Pull::Insert(batch),
-                    Ok(other) => Pull::Boundary(other),
-                    Err(RecvTimeoutError::Timeout) => Pull::Empty,
-                    Err(RecvTimeoutError::Disconnected) => Pull::Disconnected,
-                },
-            });
-            *pending = boundary;
-            let consumed = group.len() as u64;
-            ::metrics::counter!("storage_commands_total", "kind" => "insert_logs")
-                .increment(consumed);
-            stats
-                .batches_received
-                .fetch_add(group.len() as u64, Ordering::Relaxed);
-            stats.observe_queue_depth(receiver.len() + usize::from(pending.is_some()));
-
-            if group.records() > 0
-                && let Some(quota) = config.max_db_bytes
-            {
-                enforce_quota(conn, &config.sqlite_path, quota, stats);
-            }
-            transaction_group::persist_group(conn, stats, ledger, &group, insert_scratch)?;
-            Ok(consumed)
-        }
+        WriteCommand::InsertLogs(batch) => execute_inserts(
+            conn,
+            InsertBatch::Logs(batch),
+            receiver,
+            pending,
+            ledger,
+            stats,
+            config,
+            group_budget,
+            insert_scratch,
+        ),
+        WriteCommand::InsertSpans(batch) => execute_inserts(
+            conn,
+            InsertBatch::Spans(batch),
+            receiver,
+            pending,
+            ledger,
+            stats,
+            config,
+            group_budget,
+            insert_scratch,
+        ),
         other => {
             ::metrics::counter!("storage_commands_total", "kind" => other.kind()).increment(1);
             execute_non_insert(conn, other, search, stats, checkpoints)?;
             Ok(1)
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_inserts(
+    conn: &mut Connection,
+    first: InsertBatch,
+    receiver: &Receiver<WriteCommand>,
+    pending: &mut Option<WriteCommand>,
+    ledger: &CommitLedger,
+    stats: &WriterStats,
+    config: &StorageConfig,
+    group_budget: usize,
+    insert_scratch: &mut InsertScratch,
+) -> Result<u64, StorageError> {
+    #[cfg(feature = "alloc-instrument")]
+    let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
+        otel_sqlite_test_support::alloc_instrument::Phase::WriterTxn,
+    );
+    let linger = LingerWindow::armed(config.group_commit_linger);
+    let pull_command = |command: WriteCommand| match command {
+        WriteCommand::InsertLogs(batch) => Pull::Insert(InsertBatch::Logs(batch)),
+        WriteCommand::InsertSpans(batch) => Pull::Insert(InsertBatch::Spans(batch)),
+        other => Pull::Boundary(other),
+    };
+    let (group, boundary) = collect_group(first, group_budget, linger, |mode| match mode {
+        PullMode::Drain => match receiver.try_recv() {
+            Ok(command) => pull_command(command),
+            Err(TryRecvError::Empty) => Pull::Empty,
+            Err(TryRecvError::Disconnected) => Pull::Disconnected,
+        },
+        PullMode::Await(remaining) => match receiver.recv_timeout(remaining) {
+            Ok(command) => pull_command(command),
+            Err(RecvTimeoutError::Timeout) => Pull::Empty,
+            Err(RecvTimeoutError::Disconnected) => Pull::Disconnected,
+        },
+    });
+    *pending = boundary;
+    let consumed = group.len() as u64;
+    for batch in group.iter() {
+        ::metrics::counter!("storage_commands_total", "kind" => batch.kind()).increment(1);
+    }
+    stats
+        .batches_received
+        .fetch_add(group.len() as u64, Ordering::Relaxed);
+    stats.observe_queue_depth(receiver.len() + usize::from(pending.is_some()));
+
+    if group.records() > 0
+        && let Some(quota) = config.max_db_bytes
+    {
+        enforce_quota(conn, &config.sqlite_path, quota, stats);
+    }
+    transaction_group::persist_group(conn, stats, ledger, &group, insert_scratch)?;
+    Ok(consumed)
 }
 
 /// Handles barriers and maintenance commands. They never share an insert
@@ -318,7 +353,9 @@ fn execute_non_insert(
     checkpoints: &mut CheckpointTracker,
 ) -> Result<(), StorageError> {
     match command {
-        WriteCommand::InsertLogs(_) => unreachable!("insert commands are handled by execute_next"),
+        WriteCommand::InsertLogs(_) | WriteCommand::InsertSpans(_) => {
+            unreachable!("insert commands are handled by execute_next")
+        }
         WriteCommand::Flush => {}
         WriteCommand::Maintenance(operation) => {
             let _maintenance = stats.maintenance_guard();
@@ -404,15 +441,22 @@ fn run_maintenance(
                 return Ok(());
             }
         }
-        MaintenanceOperation::Prune(window) => {
-            let report = maintenance::prune(conn, window, unix_nano_now())?;
+        MaintenanceOperation::Prune(windows) => {
+            let report = maintenance::prune(conn, windows, unix_nano_now())?;
             if report.total() > 0 {
-                ::metrics::counter!("storage_records_pruned_total", "table" => "log_event")
-                    .increment(report.log_events as u64);
+                if report.log_events > 0 {
+                    ::metrics::counter!("storage_records_pruned_total", "table" => "log_event")
+                        .increment(report.log_events as u64);
+                }
+                if report.spans > 0 {
+                    ::metrics::counter!("storage_records_pruned_total", "table" => "span")
+                        .increment(report.spans as u64);
+                }
                 ::metrics::counter!("storage_dimensions_pruned_total")
                     .increment(report.dimensions_removed() as u64);
                 tracing::info!(
                     log_events = report.log_events,
+                    spans = report.spans,
                     orphaned_resources = report.resources,
                     "retention prune applied"
                 );
@@ -423,6 +467,7 @@ fn run_maintenance(
                 // waiting for the next periodic tick.
                 tracing::info!(
                     log_events = report.log_events,
+                    spans = report.spans,
                     "large prune: refreshing planner statistics"
                 );
                 maintenance::analyze(conn)?;
@@ -463,6 +508,7 @@ fn enforce_quota(
                 bytes_before = report.bytes_before,
                 bytes_after = report.bytes_after,
                 log_events = report.log_events,
+                spans = report.spans,
                 "database over size quota; evicted oldest rows",
             );
         }

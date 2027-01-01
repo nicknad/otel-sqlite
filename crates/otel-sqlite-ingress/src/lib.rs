@@ -11,7 +11,9 @@ mod grpc;
 mod health;
 pub mod logs;
 pub mod mapping;
+mod service;
 mod shutdown;
+pub mod traces;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -28,17 +30,20 @@ pub use config::{
     DEFAULT_MAX_ATTRIBUTE_KEY_BYTES, DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
     DEFAULT_MAX_ATTRIBUTES_PER_RECORD, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_CONCURRENT_STREAMS,
     DEFAULT_MAX_RECORDS_PER_REQUEST, DEFAULT_MAX_RECV_MSG_SIZE,
-    DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES, DEFAULT_SHUTDOWN_TIMEOUT, IngressConfig,
-    IngressConfigError, MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTE_VALUE_BYTES,
-    MAX_ATTRIBUTES_PER_RECORD, MAX_BODY_BYTES, MAX_CONCURRENT_STREAMS, MAX_MAPPING_CONCURRENCY,
-    MAX_RECORDS_PER_REQUEST, MAX_RECV_MSG_SIZE, MAX_SCOPE_METADATA_EXPANSION_BYTES, TlsConfig,
-    expand_bind_address,
+    DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES, DEFAULT_MAX_SPAN_EVENTS_PER_SPAN,
+    DEFAULT_MAX_SPAN_LINKS_PER_SPAN, DEFAULT_SHUTDOWN_TIMEOUT, IngressConfig, IngressConfigError,
+    MAX_ATTRIBUTE_KEY_BYTES, MAX_ATTRIBUTE_VALUE_BYTES, MAX_ATTRIBUTES_PER_RECORD, MAX_BODY_BYTES,
+    MAX_CONCURRENT_STREAMS, MAX_MAPPING_CONCURRENCY, MAX_RECORDS_PER_REQUEST, MAX_RECV_MSG_SIZE,
+    MAX_SCOPE_METADATA_EXPANSION_BYTES, MAX_SPAN_EVENTS_PER_SPAN, MAX_SPAN_LINKS_PER_SPAN,
+    TlsConfig, expand_bind_address,
 };
 pub use error::IngressError;
 pub use grpc::{
-    IngressLogsService, logs_service, serve, serve_with_shutdown, validate_tls_material,
+    IngressLogsService, IngressServices, IngressTracesService, logs_service, serve,
+    serve_with_shutdown, services, validate_tls_material,
 };
 pub use logs::LogsIngress;
+pub use traces::TracesIngress;
 
 /// Counting global allocator for instrumented measurement builds.
 ///

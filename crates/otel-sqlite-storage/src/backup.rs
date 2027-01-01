@@ -97,7 +97,8 @@ pub enum BackupError {
 #[derive(Debug, Clone, Serialize, Default, PartialEq, Eq)]
 pub struct RowCounts {
     pub log_events: i64,
-    pub log_resources: i64,
+    pub spans: i64,
+    pub resources: i64,
     pub fts_rows: i64,
 }
 
@@ -234,10 +235,26 @@ fn row_counts(conn: &Connection) -> Result<Option<RowCounts>, BackupError> {
     }
     let count =
         |sql: &str| -> Result<i64, BackupError> { Ok(conn.query_row(sql, [], |row| row.get(0))?) };
+    let resource_table = if crate::migration::table_exists(conn, "resource")? {
+        "resource"
+    } else {
+        "log_resource"
+    };
+    let spans = if crate::migration::table_exists(conn, "span")? {
+        count("SELECT COUNT(*) FROM span")?
+    } else {
+        0
+    };
+    let fts_rows = if crate::migration::table_exists(conn, "logs_fts")? {
+        count("SELECT COUNT(*) FROM logs_fts")?
+    } else {
+        0
+    };
     Ok(Some(RowCounts {
         log_events: count("SELECT COUNT(*) FROM log_event")?,
-        log_resources: count("SELECT COUNT(*) FROM log_resource")?,
-        fts_rows: count("SELECT COUNT(*) FROM logs_fts")?,
+        spans,
+        resources: count(&format!("SELECT COUNT(*) FROM {resource_table}"))?,
+        fts_rows,
     }))
 }
 

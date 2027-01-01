@@ -29,3 +29,7 @@
 
 # Standalone tool build output (each tool is its own workspace)
 /tools/comment-lint/target/
+
+# Statechart engine run outputs (Spin/TLA/Lean verify + replay artifacts)
+/out-spin-*/
+/statechart-replay/

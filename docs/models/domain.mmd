@@ -6,7 +6,7 @@
 %% Regenerate: UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-core --test domain_diagram
 %% Arrows are derived from field/variant types: `Vec<T>` means many.
 %% Enum variants render as `+payload Variant`; `Vec<u8>` is `Vec_u8` and
-%% `Arc<LogScope>` collapses to `LogScope` (shared, not copied per record).
+%% `Arc<InstrumentationScope>` collapses to `InstrumentationScope` (shared, not copied per record).
 %% Self-references (`AttributeValue::Array(Vec<AttributeValue>)`) have no arrow.
 classDiagram
     %% Attribute: struct in crates/otel-sqlite-core/src/model/attribute.rs
@@ -25,6 +25,13 @@ classDiagram
         +Vec_AttributeValue Array
         +Vec_Attribute Kvlist
     }
+    %% InstrumentationScope: struct in crates/otel-sqlite-core/src/model/scope.rs
+    class InstrumentationScope {
+        +String name
+        +String version
+        +String schema_url
+        +String attributes_json
+    }
     %% LogRecord: struct in crates/otel-sqlite-core/src/model/log.rs
     class LogRecord {
         +i64 time_unix_nano
@@ -39,14 +46,7 @@ classDiagram
         +u32 dropped_attributes_count
         +u32 flags
         +String event_name
-        +LogScope scope
-    }
-    %% LogScope: struct in crates/otel-sqlite-core/src/model/log.rs
-    class LogScope {
-        +String name
-        +String version
-        +String schema_url
-        +String attributes_json
+        +InstrumentationScope scope
     }
     %% Resource: struct in crates/otel-sqlite-core/src/model/resource.rs
     class Resource {
@@ -82,9 +82,74 @@ classDiagram
         +Fatal3
         +Fatal4
     }
+    %% SpanEvent: struct in crates/otel-sqlite-core/src/model/trace.rs
+    class SpanEvent {
+        +i64 time_unix_nano
+        +String name
+        +Vec_Attribute attributes
+        +u32 dropped_attributes_count
+    }
+    %% SpanKind: enum in crates/otel-sqlite-core/src/model/trace.rs
+    class SpanKind {
+        +Unspecified
+        +Internal
+        +Server
+        +Client
+        +Producer
+        +Consumer
+    }
+    %% SpanLink: struct in crates/otel-sqlite-core/src/model/trace.rs
+    class SpanLink {
+        +u8_16 trace_id
+        +u8_8 span_id
+        +String trace_state
+        +Vec_Attribute attributes
+        +u32 dropped_attributes_count
+        +u32 flags
+    }
+    %% SpanRecord: struct in crates/otel-sqlite-core/src/model/trace.rs
+    class SpanRecord {
+        +u8_16 trace_id
+        +u8_8 span_id
+        +u8_8 parent_span_id
+        +String trace_state
+        +u32 flags
+        +String name
+        +SpanKind kind
+        +i64 start_time_unix_nano
+        +i64 end_time_unix_nano
+        +Vec_Attribute attributes
+        +u32 dropped_attributes_count
+        +Vec_SpanEvent events
+        +u32 dropped_events_count
+        +Vec_SpanLink links
+        +u32 dropped_links_count
+        +SpanStatus status
+        +InstrumentationScope scope
+    }
+    %% SpanStatus: struct in crates/otel-sqlite-core/src/model/trace.rs
+    class SpanStatus {
+        +String message
+        +StatusCode code
+    }
+    %% StatusCode: enum in crates/otel-sqlite-core/src/model/trace.rs
+    class StatusCode {
+        +Unset
+        +Ok
+        +Error
+    }
     Attribute --> AttributeValue : value (one)
     AttributeValue --> Attribute : Kvlist (many)
     LogRecord --> Attribute : attributes (many)
-    LogRecord --> LogScope : scope (one)
+    LogRecord --> InstrumentationScope : scope (one)
     LogRecord --> Severity : severity_number (one)
     Resource --> Attribute : attributes (many)
+    SpanEvent --> Attribute : attributes (many)
+    SpanLink --> Attribute : attributes (many)
+    SpanRecord --> Attribute : attributes (many)
+    SpanRecord --> InstrumentationScope : scope (one)
+    SpanRecord --> SpanEvent : events (many)
+    SpanRecord --> SpanKind : kind (one)
+    SpanRecord --> SpanLink : links (many)
+    SpanRecord --> SpanStatus : status (one)
+    SpanStatus --> StatusCode : code (one)

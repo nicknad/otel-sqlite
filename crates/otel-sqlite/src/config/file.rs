@@ -32,6 +32,8 @@ pub(crate) struct FileConfig {
     max_attribute_value_bytes: Option<usize>,
     max_body_bytes: Option<usize>,
     max_scope_metadata_expansion_bytes: Option<usize>,
+    max_span_events_per_span: Option<usize>,
+    max_span_links_per_span: Option<usize>,
     shutdown_timeout: Option<RawDuration>,
     admission_policy: Option<String>,
     admit_max_wait: Option<RawDuration>,
@@ -90,6 +92,12 @@ impl FileConfig {
         }
         if let Some(value) = self.max_scope_metadata_expansion_bytes {
             config.ingress.max_scope_metadata_expansion_bytes = value;
+        }
+        if let Some(value) = self.max_span_events_per_span {
+            config.ingress.max_span_events_per_span = value;
+        }
+        if let Some(value) = self.max_span_links_per_span {
+            config.ingress.max_span_links_per_span = value;
         }
         apply_required_duration(
             &mut config.ingress.shutdown_timeout,

@@ -50,10 +50,16 @@ use otel_sqlite_core::storage::{CommitLedger, DurabilityMode, IngestMessage, Ins
 use otel_sqlite_ingress::mapping::pb::collector::logs::v1::{
     ExportLogsServiceRequest, logs_service_client::LogsServiceClient,
 };
+use otel_sqlite_ingress::mapping::pb::collector::trace::v1::{
+    ExportTraceServiceRequest, trace_service_client::TraceServiceClient,
+};
 use otel_sqlite_ingress::mapping::pb::common::v1::any_value::Value as AnyValueKind;
 use otel_sqlite_ingress::mapping::pb::common::v1::{AnyValue, ArrayValue, KeyValue};
 use otel_sqlite_ingress::mapping::pb::logs::v1::{
     LogRecord as ProtoLogRecord, ResourceLogs, ScopeLogs,
+};
+use otel_sqlite_ingress::mapping::pb::trace::v1::{
+    ResourceSpans as TraceResourceSpans, ScopeSpans as TraceScopeSpans, Span,
 };
 use otel_sqlite_ingress::{
     AuthConfig, IngestReceiver, IngestSender, IngressConfig, IngressError, ServingCheck, TlsConfig,
@@ -339,7 +345,18 @@ impl BootedServer {
             .iter()
             .map(|message| match message {
                 IngestMessage::Logs(chunk) => chunk.records.len(),
-                IngestMessage::Flush => 0,
+                IngestMessage::Flush | IngestMessage::Traces(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Total spans observed across enqueued chunks so far.
+    fn enqueued_span_records(&self) -> usize {
+        self.drained()
+            .iter()
+            .map(|message| match message {
+                IngestMessage::Traces(chunk) => chunk.records.len(),
+                IngestMessage::Logs(_) | IngestMessage::Flush => 0,
             })
             .sum()
     }
@@ -380,6 +397,23 @@ async fn boot(
         halt: halt_tx,
         serve_task,
         receiver,
+    }
+}
+
+fn trace_request(name: &str) -> ExportTraceServiceRequest {
+    ExportTraceServiceRequest {
+        resource_spans: vec![TraceResourceSpans {
+            scope_spans: vec![TraceScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![1; 16],
+                    span_id: vec![2; 8],
+                    name: name.to_owned(),
+                    ..Span::default()
+                }],
+                ..TraceScopeSpans::default()
+            }],
+            ..TraceResourceSpans::default()
+        }],
     }
 }
 
@@ -799,6 +833,41 @@ async fn mtls_and_bearer_token_guard_the_ingress_together() {
         outcome.is_err(),
         "connections without a client certificate must never export under mTLS (got {outcome:?})"
     );
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn trace_exports_reach_the_shared_ingest_queue() {
+    let port = free_loopback_port();
+    let (queue, receiver) = channel(64);
+    let server = boot(
+        plain_config(port, DurabilityMode::Enqueue),
+        queue,
+        receiver,
+        Arc::new(CommitLedger::new()),
+        Arc::new(AlwaysServing),
+    )
+    .await;
+    let channel = client_channel(server.addr).await;
+    let mut traces = TraceServiceClient::new(channel.clone());
+    let response = traces
+        .export(trace_request("trace-1"))
+        .await
+        .expect("trace export is served")
+        .into_inner();
+    assert!(response.partial_success.is_none());
+    assert_eq!(
+        server.enqueued_span_records(),
+        1,
+        "the span must reach the shared ingest queue"
+    );
+
+    let mut logs = LogsServiceClient::new(channel);
+    logs.export(export_request("still-works"))
+        .await
+        .expect("logs export stays served beside traces");
+    assert_eq!(server.enqueued_log_records(), 1);
 
     server.shutdown().await;
 }

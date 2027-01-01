@@ -93,6 +93,8 @@ const MAPPINGS: &[Mapping] = &[
         "max_scope_metadata_expansion_bytes",
         Int
     ),
+    mapping!("MAX_SPAN_EVENTS_PER_SPAN", "max_span_events_per_span", Int),
+    mapping!("MAX_SPAN_LINKS_PER_SPAN", "max_span_links_per_span", Int),
     mapping!("SHUTDOWN_TIMEOUT", "shutdown_timeout", Any),
     mapping!("ADMISSION_POLICY", "admission_policy", Str),
     mapping!("ADMIT_MAX_WAIT", "admit_max_wait", Any),
@@ -307,7 +309,8 @@ mod tests {
     use std::path::PathBuf;
     use std::time::Duration;
 
-    use otel_sqlite_core::storage::DurabilityMode;
+    use otel_sqlite_core::storage::{DurabilityMode, PruneWindows};
+    use otel_sqlite_runtime::PurgeSchedule;
 
     use super::apply_pairs;
     use crate::config::Config;
@@ -340,6 +343,52 @@ mod tests {
         config
             .validate()
             .expect("wildcard bind with allow_insecure_remote must validate");
+    }
+
+    #[test]
+    fn maintenance_overlay_preserves_file_purge_schedule() {
+        let file_purge = PurgeSchedule {
+            retention: PruneWindows::new(
+                Some(Duration::from_secs(7 * 86_400)),
+                Some(Duration::from_secs(86_400)),
+            ),
+            interval: Duration::from_secs(3_600),
+        };
+        let mut config = Config::default();
+        config.maintenance.purge = Some(file_purge);
+        apply_pairs(
+            &mut config,
+            vars(&[("OTEL_SQLITE_MAINTENANCE_VACUUM_INTERVAL", "24h")]),
+        )
+        .expect("valid overlays must apply");
+        assert_eq!(
+            config.maintenance.purge,
+            Some(file_purge),
+            "a vacuum-only overlay must not clear file-loaded retention"
+        );
+
+        apply_pairs(
+            &mut config,
+            vars(&[("OTEL_SQLITE_MAINTENANCE_RETENTION", "30d")]),
+        )
+        .expect("valid overlays must apply");
+        let purge = config
+            .maintenance
+            .purge
+            .as_ref()
+            .expect("retention-only overlay keeps purging enabled");
+        assert_eq!(
+            purge.retention,
+            PruneWindows::new(
+                Some(Duration::from_secs(30 * 86_400)),
+                Some(Duration::from_secs(30 * 86_400)),
+            )
+        );
+        assert_eq!(
+            purge.interval,
+            Duration::from_secs(3_600),
+            "retention-only overlay keeps the file purge interval"
+        );
     }
 
     #[test]
@@ -409,7 +458,13 @@ mod tests {
             .purge
             .as_ref()
             .expect("retention enables purging");
-        assert_eq!(purge.retention, Duration::from_secs(7 * 24 * 60 * 60));
+        assert_eq!(
+            purge.retention,
+            otel_sqlite_core::storage::PruneWindows::new(
+                Some(Duration::from_secs(7 * 24 * 60 * 60)),
+                Some(Duration::from_secs(7 * 24 * 60 * 60)),
+            )
+        );
         assert_eq!(config.watchdog.queue_pressure_ratio, 0.5);
         assert!(config.watchdog.halt_on_unhealthy);
         assert_eq!(config.metrics_address, None);

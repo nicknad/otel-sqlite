@@ -60,6 +60,14 @@ pub fn count_all_log_events(db_path: &Path) -> anyhow::Result<u64> {
     Ok(count)
 }
 
+pub fn count_all_spans(db_path: &Path) -> anyhow::Result<u64> {
+    let conn = open_readonly(db_path)?;
+    let count: u64 = conn.query_row("SELECT COUNT(*) FROM span", [], |row| {
+        row.get::<_, i64>(0).map(|value| value.max(0) as u64)
+    })?;
+    Ok(count)
+}
+
 /// Poll until every row scoped to `run_id` is persisted, proving the writer
 /// has drained everything accepted during the run.
 ///
@@ -152,7 +160,7 @@ mod tests {
             otel_sqlite_storage::latest_schema_version(),
         )?;
         conn.execute(
-            "INSERT INTO log_resource (id, service_name) VALUES ('fixture-resource', 'fixture')",
+            "INSERT INTO resource (id, service_name) VALUES ('fixture-resource', 'fixture')",
             [],
         )?;
         let insert = |run_id: &str| -> anyhow::Result<()> {

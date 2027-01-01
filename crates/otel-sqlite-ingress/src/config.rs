@@ -33,8 +33,8 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:4317";
 pub const DEFAULT_MAX_RECV_MSG_SIZE: usize = 16 * 1024 * 1024;
 /// Default cap on concurrent OTLP exports. Applied twice: as the HTTP/2
 /// `max_concurrent_streams` per connection, and as a process-wide semaphore
-/// guarding the logs service (see `LogsIngress::new`), so total in-flight exports
-/// never exceed this even across many connections.
+/// shared by both services (see `IngressCore`), so total in-flight exports
+/// across logs and traces never exceed this even across many connections.
 /// Worst-case in-flight request bytes are roughly
 /// `max_concurrent_streams * max_recv_msg_size` (64 * 16 MiB = 1 GiB at the
 /// defaults, before JSON/FTS/fingerprint expansion), so raise it only
@@ -82,11 +82,14 @@ pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 64 * 1024;
 /// Structured bodies (`ArrayValue`/`KvlistValue`) are bounded by the attribute
 /// byte bounds plus `MAX_NESTING_DEPTH` instead.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
+pub const DEFAULT_MAX_SPAN_EVENTS_PER_SPAN: usize = 128;
+pub const DEFAULT_MAX_SPAN_LINKS_PER_SPAN: usize = 128;
+
 /// Aggregate scope-metadata expansion budget per request: the estimated model
 /// bytes of one `ScopeLogs` metadata block (name + version + schema URL +
 /// attributes) multiplied by the number of member records.
 ///
-/// Mapped records share one `LogScope` per group, so this product is a
+/// Mapped records share one `InstrumentationScope` per group, so this product is a
 /// conservative worst-case bound rather than the actual mapped footprint: it
 /// still rejects a small scope block repeated across the 100k-record cap that
 /// would have forced multi-GiB mappings (and as many duplicated JSON bytes in
@@ -114,6 +117,8 @@ pub const MAX_ATTRIBUTE_KEY_BYTES: usize = 16_384;
 pub const MAX_ATTRIBUTE_VALUE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_SCOPE_METADATA_EXPANSION_BYTES: usize = 256 * 1024 * 1024;
+pub const MAX_SPAN_EVENTS_PER_SPAN: usize = 100_000;
+pub const MAX_SPAN_LINKS_PER_SPAN: usize = 100_000;
 
 #[derive(Debug, Clone)]
 pub struct IngressConfig {
@@ -136,6 +141,10 @@ pub struct IngressConfig {
     pub max_body_bytes: usize,
     /// See `DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES`.
     pub max_scope_metadata_expansion_bytes: usize,
+    /// See `DEFAULT_MAX_SPAN_EVENTS_PER_SPAN`.
+    pub max_span_events_per_span: usize,
+    /// See `DEFAULT_MAX_SPAN_LINKS_PER_SPAN`.
+    pub max_span_links_per_span: usize,
     /// When to acknowledge OTLP export requests. `Commit` (the default)
     /// holds each response until the storage writer has committed the
     /// accepted records; `Enqueue` acknowledges as soon as they entered the
@@ -143,8 +152,9 @@ pub struct IngressConfig {
     pub durability_mode: DurabilityMode,
     pub tls: Option<TlsConfig>,
     pub auth: Option<AuthConfig>,
-    /// Which admission-shed policy the logs handler enforces (see
-    /// [`crate::admission`] and ADR 0005). `None` is today's behaviour.
+    /// Which admission-shed policy the shared ingress core enforces for
+    /// both signals (see [`crate::admission`] and ADR 0005). `None` is
+    /// today's behaviour.
     pub admission_policy: AdmissionPolicy,
     /// The occupancy policy's server-chosen budget: reject a request
     /// whole when the estimated queue wait exceeds it.
@@ -165,6 +175,8 @@ impl Default for IngressConfig {
             max_attribute_value_bytes: DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             max_scope_metadata_expansion_bytes: DEFAULT_MAX_SCOPE_METADATA_EXPANSION_BYTES,
+            max_span_events_per_span: DEFAULT_MAX_SPAN_EVENTS_PER_SPAN,
+            max_span_links_per_span: DEFAULT_MAX_SPAN_LINKS_PER_SPAN,
             durability_mode: DurabilityMode::default(),
             tls: None,
             auth: None,
@@ -277,6 +289,18 @@ impl IngressConfig {
             self.max_scope_metadata_expansion_bytes,
             1024,
             MAX_SCOPE_METADATA_EXPANSION_BYTES,
+        )?;
+        Self::ensure_range(
+            "max_span_events_per_span",
+            self.max_span_events_per_span,
+            1,
+            MAX_SPAN_EVENTS_PER_SPAN,
+        )?;
+        Self::ensure_range(
+            "max_span_links_per_span",
+            self.max_span_links_per_span,
+            1,
+            MAX_SPAN_LINKS_PER_SPAN,
         )?;
         // Very large wire budgets multiply by the stream count into
         // gigabytes of worst-case inbound buffering; make sure operators
@@ -473,6 +497,22 @@ mod tests {
             max_scope_metadata_expansion_bytes: MAX_SCOPE_METADATA_EXPANSION_BYTES + 1,
             ..IngressConfig::default()
         });
+        reject!(IngressConfig {
+            max_span_events_per_span: 0,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_events_per_span: MAX_SPAN_EVENTS_PER_SPAN + 1,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_links_per_span: 0,
+            ..IngressConfig::default()
+        });
+        reject!(IngressConfig {
+            max_span_links_per_span: MAX_SPAN_LINKS_PER_SPAN + 1,
+            ..IngressConfig::default()
+        });
     }
 
     #[test]
@@ -487,6 +527,8 @@ mod tests {
             max_attribute_value_bytes: MAX_ATTRIBUTE_VALUE_BYTES,
             max_body_bytes: MAX_BODY_BYTES,
             max_scope_metadata_expansion_bytes: MAX_SCOPE_METADATA_EXPANSION_BYTES,
+            max_span_events_per_span: MAX_SPAN_EVENTS_PER_SPAN,
+            max_span_links_per_span: MAX_SPAN_LINKS_PER_SPAN,
             ..IngressConfig::default()
         }
         .validate()

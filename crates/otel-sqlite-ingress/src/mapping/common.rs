@@ -9,6 +9,37 @@ use crate::mapping::pb::common::v1::{
 };
 use crate::mapping::pb::resource::v1::Resource as ProtoResource;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Signal {
+    Logs,
+    Traces,
+}
+
+impl Signal {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Traces => "traces",
+        }
+    }
+
+    pub(crate) const fn noun(self) -> &'static str {
+        match self {
+            Self::Logs => "log",
+            Self::Traces => "trace",
+        }
+    }
+}
+
+pub(crate) fn record_loss(signal: Signal, reason: &'static str) {
+    ::metrics::counter!(
+        "otlp_mapping_loss_total",
+        "signal" => signal.as_str(),
+        "reason" => reason
+    )
+    .increment(1);
+}
+
 /// Maximum nesting depth for `ArrayValue`/`KvlistValue` structures (H3).
 ///
 /// OTLP `AnyValue` is recursively defined; without a bound a single record
@@ -36,17 +67,12 @@ pub(crate) enum ParsedId<const N: usize> {
 impl<const N: usize> ParsedId<N> {
     /// Returns the id when valid, `None` for `Absent`, and `None` plus an
     /// `otlp_mapping_loss_total` increment for present-but-invalid ids.
-    pub(crate) fn into_id(self, reason: &'static str) -> Option<[u8; N]> {
+    pub(crate) fn into_id(self, reason: &'static str, signal: Signal) -> Option<[u8; N]> {
         match self {
             Self::Valid(id) => Some(id),
             Self::Absent => None,
             Self::Invalid => {
-                ::metrics::counter!(
-                    "otlp_mapping_loss_total",
-                    "signal" => "logs",
-                    "reason" => reason
-                )
-                .increment(1);
+                record_loss(signal, reason);
                 None
             }
         }
@@ -76,11 +102,11 @@ fn parse_id<const N: usize>(value: Vec<u8>) -> ParsedId<N> {
 /// Values above `i64::MAX` saturate to `i64::MAX` instead of wrapping into a
 /// negative instant that retention would delete; each saturation counts
 /// `otlp_mapping_loss_total{reason="timestamp_overflow"}`.
-pub(crate) fn timestamp(value: u64) -> i64 {
+pub(crate) fn timestamp(value: u64, signal: Signal) -> i64 {
     i64::try_from(value).unwrap_or_else(|_| {
         ::metrics::counter!(
             "otlp_mapping_loss_total",
-            "signal" => "logs",
+            "signal" => signal.as_str(),
             "reason" => "timestamp_overflow"
         )
         .increment(1);
@@ -88,13 +114,17 @@ pub(crate) fn timestamp(value: u64) -> i64 {
     })
 }
 
-pub(crate) fn attribute_value(value: AnyValue) -> Result<AttributeValue, IngressError> {
-    attribute_value_with_depth(value, 0)
+pub(crate) fn attribute_value(
+    value: AnyValue,
+    signal: Signal,
+) -> Result<AttributeValue, IngressError> {
+    attribute_value_with_depth(value, 0, signal)
 }
 
 fn attribute_value_with_depth(
     value: AnyValue,
     depth: usize,
+    signal: Signal,
 ) -> Result<AttributeValue, IngressError> {
     match value.value {
         Some(AnyValueKind::StringValue(value)) => Ok(AttributeValue::String(value)),
@@ -116,7 +146,7 @@ fn attribute_value_with_depth(
             array
                 .values
                 .into_iter()
-                .map(|nested| attribute_value_with_depth(nested, depth + 1))
+                .map(|nested| attribute_value_with_depth(nested, depth + 1, signal))
                 .collect::<Result<Vec<_>, _>>()
                 .map(AttributeValue::Array)
         }
@@ -131,7 +161,11 @@ fn attribute_value_with_depth(
                 .map(|KeyValue { key, value, .. }| {
                     Ok(Attribute {
                         key,
-                        value: attribute_value_with_depth(value.unwrap_or_default(), depth + 1)?,
+                        value: attribute_value_with_depth(
+                            value.unwrap_or_default(),
+                            depth + 1,
+                            signal,
+                        )?,
                     })
                 })
                 .collect::<Result<Vec<_>, IngressError>>()
@@ -140,7 +174,7 @@ fn attribute_value_with_depth(
         Some(AnyValueKind::StringValueStrindex(_)) => {
             ::metrics::counter!(
                 "otlp_mapping_loss_total",
-                "signal" => "logs",
+                "signal" => signal.as_str(),
                 "reason" => "string_value_strindex"
             )
             .increment(1);
@@ -151,13 +185,16 @@ fn attribute_value_with_depth(
     }
 }
 
-pub(crate) fn attributes(values: Vec<KeyValue>) -> Result<Vec<Attribute>, IngressError> {
+pub(crate) fn attributes(
+    values: Vec<KeyValue>,
+    signal: Signal,
+) -> Result<Vec<Attribute>, IngressError> {
     values
         .into_iter()
         .map(|KeyValue { key, value, .. }| {
             Ok(Attribute {
                 key,
-                value: attribute_value(value.unwrap_or_default())?,
+                value: attribute_value(value.unwrap_or_default(), signal)?,
             })
         })
         .collect()
@@ -346,7 +383,7 @@ pub(crate) fn scope_metadata_bytes(
 ///
 /// The budget models `metadata_bytes * members` — the amplification the
 /// request could force if every record copied its scope metadata. Since the
-/// mapped model now shares one `LogScope` per group, the check is a
+/// mapped model now shares one `InstrumentationScope` per group, the check is a
 /// conservative worst-case bound, not the actual mapped footprint. Checked
 /// with division to stay overflow-free for hostile `members` values.
 pub(crate) fn check_scope_expansion(
@@ -378,10 +415,11 @@ pub(crate) fn check_scope_expansion(
 pub(crate) fn convert_resource(
     value: ProtoResource,
     schema_url: String,
+    signal: Signal,
 ) -> Result<Resource, IngressError> {
     Ok(Resource {
         id: String::new(),
-        attributes: attributes(value.attributes)?,
+        attributes: attributes(value.attributes, signal)?,
         schema_url,
     })
 }

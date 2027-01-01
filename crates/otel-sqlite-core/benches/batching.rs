@@ -10,6 +10,7 @@
 //! Run with `cargo bench -p otel-sqlite-core`.
 
 use std::hint::black_box;
+use std::sync::Arc;
 use std::time::Duration;
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
@@ -54,8 +55,10 @@ fn batcher_config(capacity: usize) -> InsertBatcherConfig {
 
 fn origin() -> BatchOrigin {
     BatchOrigin {
-        resource: Some(Resource::new(vec![("service.name", "checkout").into()])),
-        schema_url: "https://example.test/schemas/logs".to_owned(),
+        resource: Some(Arc::new(Resource::new(vec![
+            ("service.name", "checkout").into(),
+        ]))),
+        schema_url: Arc::from("https://example.test/schemas/logs"),
     }
 }
 

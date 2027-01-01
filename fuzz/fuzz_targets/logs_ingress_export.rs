@@ -94,6 +94,9 @@ fuzz_target!(|data: &[u8]| {
             // Control commands carry no records and are never produced by
             // OTLP handlers; tolerated for exhaustiveness.
             IngestMessage::Flush => {}
+            IngestMessage::Traces(_) => {
+                panic!("logs export must not emit a traces message")
+            }
         }
     }
     if accepted {

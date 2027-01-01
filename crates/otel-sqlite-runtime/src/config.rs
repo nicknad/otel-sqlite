@@ -9,7 +9,7 @@
 
 use std::time::Duration;
 
-use otel_sqlite_core::storage::CheckpointMode;
+use otel_sqlite_core::storage::{CheckpointMode, PruneWindows};
 use thiserror::Error;
 
 /// Enablement and cadence of age-based purging.
@@ -19,9 +19,8 @@ use thiserror::Error;
 /// there is no state where one is configured without the other.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PurgeSchedule {
-    /// Rows older than this window are deleted when the writer executes the
-    /// prune command.
-    pub retention: Duration,
+    /// Per-signal retention windows. A `None` signal is not pruned.
+    pub retention: PruneWindows,
     /// How often a prune command is enqueued.
     pub interval: Duration,
 }
@@ -94,7 +93,11 @@ impl MaintenanceConfig {
             return Err(MaintenanceConfigError::ZeroRetryDelay);
         }
         if let Some(purge) = self.purge {
-            if purge.retention.is_zero() {
+            let zero_window = [purge.retention.logs, purge.retention.spans]
+                .into_iter()
+                .flatten()
+                .any(|window| window.is_zero());
+            if zero_window {
                 return Err(MaintenanceConfigError::ZeroPurgeRetention);
             }
             if purge.interval.is_zero() {
@@ -361,28 +364,36 @@ mod tests {
     fn purge_schedule_must_be_non_zero() {
         let base = MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(3_600),
+                retention: PruneWindows::new(
+                    Some(Duration::from_secs(3_600)),
+                    Some(Duration::from_secs(3_600)),
+                ),
                 interval: Duration::from_secs(60),
             }),
             ..MaintenanceConfig::default()
         };
         base.validate().expect("valid purge schedule");
 
+        for retention in [
+            PruneWindows::new(Some(Duration::ZERO), None),
+            PruneWindows::new(None, Some(Duration::ZERO)),
+        ] {
+            assert_eq!(
+                MaintenanceConfig {
+                    purge: Some(PurgeSchedule {
+                        retention,
+                        interval: Duration::from_secs(60),
+                    }),
+                    ..base.clone()
+                }
+                .validate(),
+                Err(MaintenanceConfigError::ZeroPurgeRetention)
+            );
+        }
         assert_eq!(
             MaintenanceConfig {
                 purge: Some(PurgeSchedule {
-                    retention: Duration::ZERO,
-                    interval: Duration::from_secs(60),
-                }),
-                ..base.clone()
-            }
-            .validate(),
-            Err(MaintenanceConfigError::ZeroPurgeRetention)
-        );
-        assert_eq!(
-            MaintenanceConfig {
-                purge: Some(PurgeSchedule {
-                    retention: Duration::from_secs(3_600),
+                    retention: base.purge.expect("purge").retention,
                     interval: Duration::ZERO,
                 }),
                 ..base.clone()

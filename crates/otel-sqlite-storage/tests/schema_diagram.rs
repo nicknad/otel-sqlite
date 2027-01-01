@@ -84,12 +84,12 @@ fn generate() -> String {
         current_version()
     );
     out.push_str("%% Regenerate: UPDATE_MODEL_DOCS=1 cargo test -p otel-sqlite-storage --test schema_diagram\n");
-    out.push_str("%% Signal scope: logs only; migration 005 dropped every metric table.\n");
+    out.push_str("%% Signal scope: logs and spans; migration 005 dropped every metric table.\n");
     out.push_str(
-        "%% `logs` is a view, `logs_fts` a contentless FTS5 index kept in sync by triggers;\n",
+        "%% `logs` and `spans` are views, `logs_fts` a contentless FTS5 index kept in sync by triggers;\n",
     );
-    out.push_str("%% both are dashed because neither owns storage of its own.\n");
-    out.push_str("%% `schema_migrations` is the migration ledger, not log data.\n");
+    out.push_str("%% all are dashed because none owns storage of its own.\n");
+    out.push_str("%% `schema_migrations` is the migration ledger, not telemetry data.\n");
     out.push_str("erDiagram\n");
 
     for relationship in &relationships {
@@ -246,7 +246,13 @@ fn relationships(conn: &Connection, entities: &[Entity]) -> Vec<Relationship> {
     relationships.push(Relationship {
         parent: "log_event".to_owned(),
         child: "logs".to_owned(),
-        label: "read-side projection of log_event + log_resource".to_owned(),
+        label: "read-side projection of log_event + resource".to_owned(),
+        kind: "||..o{",
+    });
+    relationships.push(Relationship {
+        parent: "span".to_owned(),
+        child: "spans".to_owned(),
+        label: "read-side projection of span + resource".to_owned(),
         kind: "||..o{",
     });
     relationships.push(Relationship {

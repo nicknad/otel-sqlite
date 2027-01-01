@@ -51,6 +51,12 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/upgrades/006_search_index_modes.sql"),
         disable_foreign_keys: false,
     },
+    Migration {
+        version: "007",
+        description: "Trace signal: shared resource dimension, span table, indexes and spans view",
+        sql: include_str!("../migrations/upgrades/007_trace_signal.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 /// Newest schema version this baseline is equivalent to.
@@ -58,19 +64,20 @@ const MIGRATIONS: &[Migration] = &[
 /// A fresh database executes [`BASELINE_SQL`] once and is stamped as satisfying
 /// every migration up to and including this version. Keep this equal to the
 /// last legacy migration that the baseline folds in; a unit test enforces it.
-const BASELINE_VERSION: &str = "006";
+const BASELINE_VERSION: &str = "007";
 
-/// Complete logs-only schema for a brand-new database.
+/// Complete logs-and-traces schema for a brand-new database.
 ///
 /// It is the frozen result of the historical ladder at [`BASELINE_VERSION`],
-/// with the metric signal removed rather than created and then dropped, plus
-/// the reduced, trigger-maintained search index.
-const BASELINE_SQL: &str = include_str!("../migrations/baseline_006.sql");
+/// with the metric signal removed rather than created and then dropped, the
+/// reduced trigger-maintained search index, and the shared resource dimension
+/// with span storage.
+const BASELINE_SQL: &str = include_str!("../migrations/baseline_007.sql");
 
 /// Stamp text for versions satisfied by [`BASELINE_SQL`]. Their historical
 /// DDL never ran, so this deliberately does not reuse the per-version
 /// descriptions that mention the metric schema.
-const BASELINE_DESCRIPTION: &str = "Satisfied by squashed logs-only baseline";
+const BASELINE_DESCRIPTION: &str = "Satisfied by squashed logs-and-traces baseline";
 
 struct Migration {
     version: &'static str,
@@ -264,7 +271,7 @@ fn apply_baseline(conn: &mut Connection) -> Result<(), StorageError> {
 
     tracing::info!(
         version = BASELINE_VERSION,
-        "applied squashed logs-only schema baseline"
+        "applied squashed logs-and-traces schema baseline"
     );
     Ok(())
 }
@@ -295,7 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn baseline_sql_is_logs_only_and_folds_in_fts_and_scope_columns() {
+    fn baseline_sql_is_logs_and_traces_only_and_folds_in_fts_and_scope_columns() {
         for metric_object in [
             "metric_data_point",
             "metric_series",
@@ -324,6 +331,16 @@ mod tests {
             BASELINE_SQL.contains("scope_attributes_json")
                 && BASELINE_SQL.contains("scope_schema_url"),
             "baseline must fold in the log scope columns"
+        );
+        assert!(
+            BASELINE_SQL.contains("CREATE TABLE IF NOT EXISTS resource")
+                && !BASELINE_SQL.contains("log_resource"),
+            "baseline must use the shared resource table"
+        );
+        assert!(
+            BASELINE_SQL.contains("CREATE TABLE IF NOT EXISTS span")
+                && BASELINE_SQL.contains("CREATE VIEW IF NOT EXISTS spans"),
+            "baseline must include the trace span table and read view"
         );
     }
 
@@ -373,5 +390,181 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM log_event", [], |row| row.get(0))
             .expect("count logs");
         assert_eq!(canonical, 1, "canonical rows survive the upgrade");
+    }
+
+    #[test]
+    fn upgrade_007_renames_resource_and_adds_spans_with_live_foreign_keys() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("upgrade-007.db");
+        let mut conn = Connection::open(&path).expect("open database");
+        migrate_up_to(&mut conn, "006").expect("build a 006 database");
+        conn.execute(
+            "INSERT INTO log_resource (id, service_name) VALUES ('r', 'checkout')",
+            [],
+        )
+        .expect("seed resource");
+        conn.execute(
+            "INSERT INTO log_event
+                 (resource_id, timestamp_ns, observed_timestamp_ns, severity_number, body)
+             VALUES ('r', 1, 1, 9, 'payment failed')",
+            [],
+        )
+        .expect("seed log");
+
+        migrate(&mut conn).expect("apply 007");
+
+        assert!(!table_exists(&conn, "log_resource").expect("check old table"));
+        assert!(table_exists(&conn, "resource").expect("check new table"));
+        assert!(table_exists(&conn, "span").expect("check span table"));
+        let old_index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master
+                 WHERE type = 'index' AND name = 'idx_log_resource_service'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count old index");
+        assert_eq!(
+            old_index, 0,
+            "old resource index must not survive the rename"
+        );
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM logs WHERE service_name = 'checkout'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("logs view reads the shared resource");
+        assert_eq!(count, 1);
+        let parent: String = conn
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_list('log_event')
+                 WHERE \"from\" = 'resource_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("log_event foreign key");
+        assert_eq!(parent, "resource");
+        let span_parent: String = conn
+            .query_row(
+                "SELECT \"table\" FROM pragma_foreign_key_list('span')
+                 WHERE \"from\" = 'resource_id'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("span foreign key");
+        assert_eq!(span_parent, "resource");
+        conn.execute(
+            "INSERT INTO span
+                 (resource_id, trace_id, span_id, start_time_unix_nano, end_time_unix_nano, name)
+             VALUES ('r', X'00000000000000000000000000000001', X'0000000000000001', 10, 20, 'op')",
+            [],
+        )
+        .expect("seed span");
+        conn.execute("DELETE FROM resource WHERE id = 'r'", [])
+            .expect("delete resource");
+        assert_eq!(
+            conn.query_row("SELECT COUNT(*) FROM span", [], |row| row.get::<_, i64>(0))
+                .expect("count spans"),
+            0,
+            "resource cascade reaches spans"
+        );
+    }
+
+    #[test]
+    fn fresh_baseline_matches_replayed_007_schema_shape() {
+        fn schema_shape(conn: &Connection) -> Vec<String> {
+            let mut shape = Vec::new();
+            let tables: Vec<String> = conn
+                .prepare(
+                    "SELECT name FROM sqlite_master
+                     WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
+                       AND name NOT LIKE 'logs_fts_%'
+                     ORDER BY name",
+                )
+                .expect("tables")
+                .query_map([], |row| row.get(0))
+                .expect("map")
+                .collect::<Result<_, _>>()
+                .expect("collect");
+            for table in tables {
+                let cols: Vec<String> = conn
+                    .prepare(
+                        "SELECT name || ':' || type || ':' || \"notnull\" || ':' ||
+                                IFNULL(dflt_value, '<null>') || ':' || pk
+                         FROM pragma_table_info(?1) ORDER BY cid",
+                    )
+                    .expect("table_info")
+                    .query_map([table.as_str()], |row| row.get(0))
+                    .expect("map")
+                    .collect::<Result<_, _>>()
+                    .expect("collect");
+                shape.push(format!("table:{table}({})", cols.join(",")));
+                let fks: Vec<String> = conn
+                    .prepare(
+                        "SELECT \"table\" || '.' || \"from\" || '->' || \"to\" || ':' || on_delete
+                         FROM pragma_foreign_key_list(?1) ORDER BY id",
+                    )
+                    .expect("fk_list")
+                    .query_map([table.as_str()], |row| row.get(0))
+                    .expect("map")
+                    .collect::<Result<_, _>>()
+                    .expect("collect");
+                shape.push(format!("fks:{table}({})", fks.join(",")));
+            }
+            let views: Vec<String> = conn
+                .prepare("SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY name")
+                .expect("views")
+                .query_map([], |row| row.get(0))
+                .expect("map")
+                .collect::<Result<_, _>>()
+                .expect("collect");
+            for view in views {
+                let cols: Vec<String> = conn
+                    .prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
+                    .expect("view columns")
+                    .query_map([view.as_str()], |row| row.get(0))
+                    .expect("map")
+                    .collect::<Result<_, _>>()
+                    .expect("collect");
+                shape.push(format!("view:{view}({})", cols.join(",")));
+            }
+            let indexes: Vec<String> = conn
+                .prepare(
+                    "SELECT name || '@' || tbl_name FROM sqlite_master
+                     WHERE type = 'index' AND name NOT LIKE 'sqlite_%'
+                     ORDER BY name",
+                )
+                .expect("indexes")
+                .query_map([], |row| row.get(0))
+                .expect("map")
+                .collect::<Result<_, _>>()
+                .expect("collect");
+            for index in indexes {
+                shape.push(format!("index:{index}"));
+            }
+            shape
+        }
+
+        let fresh_dir = tempfile::tempdir().expect("tempdir");
+        let fresh_path = fresh_dir.path().join("fresh.db");
+        let mut fresh = Connection::open(&fresh_path).expect("open fresh");
+        migrate(&mut fresh).expect("apply baseline");
+
+        let old_dir = tempfile::tempdir().expect("tempdir");
+        let old_path = old_dir.path().join("replayed.db");
+        let mut replayed = Connection::open(&old_path).expect("open replayed");
+        migrate_up_to(&mut replayed, "006").expect("build 006");
+        migrate(&mut replayed).expect("apply 007");
+
+        assert_eq!(schema_shape(&fresh), schema_shape(&replayed));
+        assert_eq!(
+            schema_shape(&fresh)
+                .iter()
+                .filter(|line| line.starts_with("fks:span("))
+                .cloned()
+                .collect::<Vec<_>>(),
+            vec!["fks:span(resource.resource_id->id:CASCADE)".to_owned()]
+        );
     }
 }

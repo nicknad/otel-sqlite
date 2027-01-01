@@ -11,12 +11,46 @@
 //! Statement reuse relies on rusqlite's `prepare_cached`; the SQL strings are
 //! module-private constants next to their only callers.
 
+use std::collections::BTreeMap;
+
 use otel_sqlite_core::model::Resource;
+use otel_sqlite_core::storage::BatchOrigin;
+use rusqlite::Connection;
+
+use crate::error::StorageError;
 
 mod identity;
 mod logs;
+mod traces;
 
-pub(crate) use logs::{SalvageOutcome, insert_logs, insert_logs_tolerant};
+pub(crate) use logs::{insert_logs, insert_logs_tolerant};
+pub(crate) use traces::{insert_spans, insert_spans_tolerant};
+
+/// Result of a tolerant insert pass, including which records were dropped for
+/// each durability ticket.
+#[derive(Debug, Default)]
+pub(crate) struct SalvageOutcome {
+    pub(crate) kept: u64,
+    pub(crate) dropped: u64,
+    /// `ticket -> (kept, dropped)` for every ticket touched by the batch.
+    pub(crate) by_ticket: BTreeMap<u64, (u64, u64)>,
+}
+
+pub(crate) fn resolve_batch_resource(
+    conn: &Connection,
+    origin: &BatchOrigin,
+    scratch: &mut InsertScratch,
+) -> Result<(), StorageError> {
+    if let Some(resource) = &origin.resource {
+        identity::resolve_resource(conn, resource, scratch)
+    } else {
+        let resource = Resource {
+            schema_url: origin.schema_url.to_string(),
+            ..Resource::default()
+        };
+        identity::resolve_resource(conn, &resource, scratch)
+    }
+}
 
 /// Empty strings are stored as NULL so sparse columns compress better and
 /// queries can distinguish "absent" from "empty".

@@ -5,9 +5,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{
+    Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
+};
 use otel_sqlite_core::storage::{
-    BatchOrigin, IngestMessage, LogChunk, MaintenanceOperation, WriteCommand,
+    BatchOrigin, IngestMessage, LogChunk, MaintenanceOperation, PruneWindows, WriteCommand,
 };
 use otel_sqlite_storage::{FtsMode, Storage, StorageConfig, StorageError};
 use rusqlite::Connection;
@@ -23,8 +25,10 @@ fn logs_message(records: Vec<LogRecord>) -> IngestMessage {
 fn message_for_service(service: &str, record: LogRecord) -> IngestMessage {
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![("service.name", service).into()])),
-            schema_url: String::new(),
+            resource: Some(Arc::new(Resource::new(vec![
+                ("service.name", service).into(),
+            ]))),
+            schema_url: Arc::from(""),
         },
         records: vec![record],
         commit_seq: 0,
@@ -41,7 +45,7 @@ fn sample_message() -> IngestMessage {
         trace_id: [7; 16],
         span_id: [9; 8],
         event_name: "order.failed".to_owned(),
-        scope: Arc::new(LogScope::new(
+        scope: Arc::new(InstrumentationScope::new(
             "scope-a".to_owned(),
             "1.0.0".to_owned(),
             Vec::new(),
@@ -56,11 +60,11 @@ fn sample_message() -> IngestMessage {
 
     IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![
+            resource: Some(Arc::new(Resource::new(vec![
                 ("service.name", "checkout").into(),
                 ("retries", 3_i64).into(),
-            ])),
-            schema_url: "https://example.test/schemas".to_owned(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas"),
         },
         records: vec![
             record,
@@ -110,8 +114,7 @@ fn writes_logs_deduplicates_resources() -> Result<(), Box<dyn std::error::Error>
 
     let conn = Connection::open(&db_path)?;
     let log_count: i64 = conn.query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))?;
-    let resource_count: i64 =
-        conn.query_row("SELECT COUNT(*) FROM log_resource", [], |r| r.get(0))?;
+    let resource_count: i64 = conn.query_row("SELECT COUNT(*) FROM resource", [], |r| r.get(0))?;
     let service: String = conn.query_row(
         "SELECT service_name FROM logs WHERE body = 'payment failed'",
         [],
@@ -205,7 +208,7 @@ fn log_search_index_tracks_inserts_and_prunes_without_rebuild()
         storage
             .producer()
             .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-                Duration::from_secs(1),
+                PruneWindows::new(Some(Duration::from_secs(1)), Some(Duration::from_secs(1))),
             )))?;
         drop(sender);
         storage.join()?;
@@ -537,7 +540,10 @@ fn retention_prunes_logs_collects_orphans_and_leaves_no_fts_ghosts()
     storage
         .producer()
         .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-            Duration::from_secs(1),
+            PruneWindows::new(
+                Some(Duration::from_secs(3_600)),
+                Some(Duration::from_secs(3_600)),
+            ),
         )))?;
     drop(sender);
     storage.join()?;
@@ -563,12 +569,12 @@ fn retention_prunes_logs_collects_orphans_and_leaves_no_fts_ghosts()
     );
     // Dimension GC: the pruned event's resource is fully orphaned.
     assert_eq!(
-        scalar("SELECT COUNT(*) FROM log_resource"),
+        scalar("SELECT COUNT(*) FROM resource"),
         1,
         "the resource of the pruned event must be collected"
     );
     let surviving_service: String =
-        conn.query_row("SELECT service_name FROM log_resource", [], |r| r.get(0))?;
+        conn.query_row("SELECT service_name FROM resource", [], |r| r.get(0))?;
     assert_eq!(surviving_service, "svc-live");
 
     // Search returns no ghosts of the pruned event, and the fresh one stays
@@ -614,8 +620,10 @@ fn mapping_fidelity_persists_canonical_structured_values() -> Result<(), Box<dyn
 
     sender.send(IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
-            resource: Some(Resource::new(vec![("service.name", "checkout").into()])),
-            schema_url: "https://example.test/schemas/logs".to_owned(),
+            resource: Some(Arc::new(Resource::new(vec![
+                ("service.name", "checkout").into(),
+            ]))),
+            schema_url: Arc::from("https://example.test/schemas/logs"),
         },
         records: vec![LogRecord {
             time_unix_nano: 1_000,
@@ -632,7 +640,7 @@ fn mapping_fidelity_persists_canonical_structured_values() -> Result<(), Box<dyn
                     }]),
                 ]),
             }],
-            scope: Arc::new(LogScope::new(
+            scope: Arc::new(InstrumentationScope::new(
                 "scope-a".to_owned(),
                 "1.0.0".to_owned(),
                 vec![
@@ -711,7 +719,7 @@ fn resource_less_group_keeps_its_schema_url() -> Result<(), Box<dyn std::error::
     sender.send(IngestMessage::Logs(LogChunk {
         origin: BatchOrigin {
             resource: None,
-            schema_url: "https://example.test/schemas/logs".to_owned(),
+            schema_url: Arc::from("https://example.test/schemas/logs"),
         },
         records: vec![LogRecord {
             time_unix_nano: 1_000,
@@ -725,11 +733,10 @@ fn resource_less_group_keeps_its_schema_url() -> Result<(), Box<dyn std::error::
     storage.join()?;
 
     let conn = Connection::open(&db_path)?;
-    let (service_name, schema_url): (String, Option<String>) = conn.query_row(
-        "SELECT service_name, schema_url FROM log_resource",
-        [],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
+    let (service_name, schema_url): (String, Option<String>) =
+        conn.query_row("SELECT service_name, schema_url FROM resource", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
     assert_eq!(service_name, "");
     assert_eq!(
         schema_url.as_deref(),

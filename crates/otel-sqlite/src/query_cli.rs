@@ -47,6 +47,7 @@ pub struct QueryArgs {
     pub services: Vec<String>,
     pub severity_min: Option<u8>,
     pub trace_id: Option<[u8; 16]>,
+    pub span_id: Option<[u8; 8]>,
     pub attributes: Vec<AttributeFilter>,
     pub text: Option<String>,
     pub limit: usize,
@@ -72,6 +73,8 @@ Filters (all optional; filters combine with AND):
   --service NAME         service name; repeat to widen the set
   --severity-min LEVEL   trace | debug | info | warn | error | fatal, or 0..=24
   --trace-id HEX         32 hex characters (16-byte trace id)
+  --span-id HEX          16 hex characters (8-byte span id); combine with
+                         --trace-id to pinpoint one span
   --attr KEY=VALUE       attribute equality; --attr KEY matches any value; repeatable
   --match TEXT           full-text search over the body (requires the search index)
 
@@ -88,7 +91,8 @@ Examples:
   otel-sqlite query --db otel-logs.db --since 15m
   otel-sqlite query --service checkout --severity-min error --limit 20
   otel-sqlite query --match \"connection refused\" --format ndjson --follow
-  otel-sqlite query --attr http.status=500 --order asc --offset 100"
+  otel-sqlite query --attr http.status=500 --order asc --offset 100
+  otel-sqlite query --trace-id 11111111111111111111111111111111 --span-id 0101010101010101"
     );
 }
 
@@ -101,6 +105,7 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
     let mut services: Vec<String> = Vec::new();
     let mut severity_min: Option<u8> = None;
     let mut trace_id: Option<[u8; 16]> = None;
+    let mut span_id: Option<[u8; 8]> = None;
     let mut attributes: Vec<AttributeFilter> = Vec::new();
     let mut text: Option<String> = None;
     let mut limit: Option<usize> = None;
@@ -146,6 +151,10 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
                 let raw = value(flag, &mut iter)?;
                 set_once(&mut trace_id, parse_trace_id(&raw)?, "--trace-id")?;
             }
+            "--span-id" => {
+                let raw = value(flag, &mut iter)?;
+                set_once(&mut span_id, parse_span_id(&raw)?, "--span-id")?;
+            }
             "--attr" => attributes.push(parse_attribute(&value(flag, &mut iter)?)?),
             "--match" => {
                 let raw = value(flag, &mut iter)?;
@@ -181,8 +190,8 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
             }
             other => bail!(
                 "unknown query flag {other} (expected --db, --since, --until, --service, \
-                 --severity-min, --trace-id, --attr, --match, --limit, --offset, --order, \
-                 --format, --follow, --no-header, --help)"
+                 --severity-min, --trace-id, --span-id, --attr, --match, --limit, --offset, \
+                 --order, --format, --follow, --no-header, --help)"
             ),
         }
     }
@@ -203,6 +212,7 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
         services,
         severity_min,
         trace_id,
+        span_id,
         attributes,
         text,
         limit: limit.unwrap_or(DEFAULT_LIMIT),
@@ -292,6 +302,9 @@ fn build_query(args: &QueryArgs) -> LogQuery {
     if let Some(trace_id) = args.trace_id {
         query = query.trace_id(trace_id);
     }
+    if let Some(span_id) = args.span_id {
+        query = query.span_id(span_id);
+    }
     for service in &args.services {
         query = query.service(service.clone());
     }
@@ -372,7 +385,7 @@ fn write_table(writer: &mut impl Write, rows: &[LogRow], header: bool) -> io::Re
 }
 
 /// A table row's timestamp: UTC, millisecond precision, fixed width.
-fn format_table_time(ns: i64) -> String {
+pub(crate) fn format_table_time(ns: i64) -> String {
     let parts = civil_parts(ns);
     format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}.{:03}",
@@ -387,7 +400,7 @@ fn format_table_time(ns: i64) -> String {
 }
 
 /// Collapses control characters to spaces and clips the result.
-fn one_line(text: &str, max_chars: usize) -> String {
+pub(crate) fn one_line(text: &str, max_chars: usize) -> String {
     let flat: String = text
         .chars()
         .map(|character| {
@@ -407,7 +420,7 @@ fn one_line(text: &str, max_chars: usize) -> String {
     }
 }
 
-fn truncate(text: &str, max_chars: usize) -> String {
+pub(crate) fn truncate(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         text.to_owned()
     } else {
@@ -447,7 +460,7 @@ fn civil_parts(ns: i64) -> CivilParts {
 
 /// Formats Unix nanoseconds as RFC 3339 in UTC, trimming trailing zeroes in
 /// the fractional part.
-fn format_rfc3339(ns: i64) -> String {
+pub(crate) fn format_rfc3339(ns: i64) -> String {
     let parts = civil_parts(ns);
     if parts.nanos == 0 {
         return format!(
@@ -463,7 +476,7 @@ fn format_rfc3339(ns: i64) -> String {
     )
 }
 
-fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> {
+pub(crate) fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> {
     match iter.next() {
         Some(value) if !value.starts_with("--") => Ok(value),
         Some(value) => bail!("flag {flag} needs a value, got {value}"),
@@ -471,7 +484,7 @@ fn value(flag: &str, iter: &mut impl Iterator<Item = String>) -> Result<String> 
     }
 }
 
-fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
+pub(crate) fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     if slot.is_some() {
         bail!("flag {flag} was given more than once");
     }
@@ -479,7 +492,7 @@ fn set_once<T>(slot: &mut Option<T>, value: T, flag: &str) -> Result<()> {
     Ok(())
 }
 
-fn parse_order(raw: &str) -> Result<SortOrder> {
+pub(crate) fn parse_order(raw: &str) -> Result<SortOrder> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "asc" | "oldest" | "oldest-first" => Ok(SortOrder::OldestFirst),
         "desc" | "newest" | "newest-first" => Ok(SortOrder::NewestFirst),
@@ -487,7 +500,7 @@ fn parse_order(raw: &str) -> Result<SortOrder> {
     }
 }
 
-fn parse_format(raw: &str) -> Result<Format> {
+pub(crate) fn parse_format(raw: &str) -> Result<Format> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "table" => Ok(Format::Table),
         "json" => Ok(Format::Json),
@@ -516,7 +529,18 @@ fn parse_severity(raw: &str) -> Result<u8> {
     Ok(severity as u8)
 }
 
-fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
+pub(crate) fn parse_span_id(raw: &str) -> Result<[u8; 8]> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .with_context(|| format!("--span-id must be 16 hex characters, got {trimmed}"))?;
+    let bytes: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--span-id must be exactly 16 hex characters (8 bytes)"))?;
+    Ok(bytes)
+}
+
+pub(crate) fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
     let trimmed = raw.trim();
     let bytes = hex::decode(trimmed)
         .with_context(|| format!("--trace-id must be 32 hex characters, got {trimmed}"))?;
@@ -527,7 +551,7 @@ fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {
     Ok(bytes)
 }
 
-fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
+pub(crate) fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
     if let Some((key, value)) = raw.split_once('=') {
         if key.is_empty() {
             bail!("--attr requires a key before '='");
@@ -542,7 +566,7 @@ fn parse_attribute(raw: &str) -> Result<AttributeFilter> {
 }
 
 /// Accepts an RFC 3339 timestamp or a span relative to now (15m, 2h, 7d).
-fn parse_filter_time(raw: &str, flag: &str) -> Result<i64> {
+pub(crate) fn parse_filter_time(raw: &str, flag: &str) -> Result<i64> {
     let trimmed = raw.trim();
     if looks_like_timestamp(trimmed) {
         return parse_rfc3339(trimmed)

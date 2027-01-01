@@ -1,12 +1,13 @@
 use std::fmt;
+use std::sync::Arc;
 use std::time::Duration;
 
-use crate::model::LogRecord;
+use crate::model::{LogRecord, SpanRecord};
 
 use super::batch::WriteBatch;
 
 /// Origin metadata shared by all records of one mapped OTLP payload group
-/// (`ResourceLogs`).
+/// (`ResourceLogs` or `ResourceSpans`).
 ///
 /// Records keep their batch-level origin so the insert batcher can combine
 /// arbitrary incoming groups without ever attributing records to the wrong
@@ -14,8 +15,8 @@ use super::batch::WriteBatch;
 /// [`WriteBatch`].
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct BatchOrigin {
-    pub resource: Option<crate::model::Resource>,
-    pub schema_url: String,
+    pub resource: Option<Arc<crate::model::Resource>>,
+    pub schema_url: Arc<str>,
 }
 
 /// One mapped group of log records plus its origin, as handed from ingress to
@@ -41,20 +42,36 @@ impl LogChunk {
     }
 }
 
+#[derive(Debug)]
+pub struct SpanChunk {
+    pub origin: BatchOrigin,
+    pub records: Vec<SpanRecord>,
+    pub commit_seq: u64,
+}
+
+impl SpanChunk {
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+}
+
 /// Input side of the ingestion pipeline: one item on the FIFO stream between
 /// ingress and the storage-owned insert batcher.
 ///
-/// Most items are payloads — mapped records (`LogChunk`) that the batcher
-/// absorbs into sized [`WriteBatch`]es; their boundaries are *not* SQLite
-/// transaction boundaries. The remaining item is the `Flush` barrier, an
-/// instruction the batcher executes in stream order. Both kinds must share one
-/// stream because a barrier derives its ordering guarantee from interleaving
-/// with the payloads it brackets. Maintenance and checkpoint commands reach
-/// the writer directly through its producer handle, not this channel.
+/// Most items are payloads — mapped records (`LogChunk` or `SpanChunk`) that
+/// the batcher absorbs into sized [`WriteBatch`]es; their boundaries are *not*
+/// SQLite transaction boundaries. The remaining item is the `Flush` barrier,
+/// an instruction the batcher executes in stream order. Both kinds must share
+/// one stream because a barrier derives its ordering guarantee from
+/// interleaving with the payloads it brackets. Maintenance and checkpoint
+/// commands reach the writer directly through its producer handle, not this
+/// channel.
 #[derive(Debug)]
 pub enum IngestMessage {
     /// Mapped log records plus their origin; a payload for the batcher.
     Logs(LogChunk),
+    /// Mapped spans plus their origin; a payload for the batcher.
+    Traces(SpanChunk),
     /// Order barrier: the batcher first flushes its partial buffers, then
     /// forwards this, so everything ingested before it reaches SQLite before
     /// anything ingested afterwards is observed.
@@ -67,6 +84,7 @@ impl IngestMessage {
     pub fn set_commit_seq(&mut self, commit_seq: u64) {
         match self {
             Self::Logs(chunk) => chunk.commit_seq = commit_seq,
+            Self::Traces(chunk) => chunk.commit_seq = commit_seq,
             Self::Flush => {}
         }
     }
@@ -75,6 +93,7 @@ impl IngestMessage {
     pub const fn commit_seq(&self) -> Option<u64> {
         match self {
             Self::Logs(chunk) => Some(chunk.commit_seq),
+            Self::Traces(chunk) => Some(chunk.commit_seq),
             Self::Flush => None,
         }
     }
@@ -83,6 +102,7 @@ impl IngestMessage {
     pub fn record_count(&self) -> usize {
         match self {
             Self::Logs(chunk) => chunk.records.len(),
+            Self::Traces(chunk) => chunk.records.len(),
             Self::Flush => 0,
         }
     }
@@ -100,7 +120,7 @@ pub struct RecordSegment {
     pub complete: bool,
 }
 
-/// A storage-ready batch of log records with its origin.
+/// A storage-ready batch of records of one signal with its origin.
 ///
 /// `segments` partitions `records` in order and says which durability ticket
 /// each run belongs to; only a segment with `complete = true` may settle its
@@ -109,21 +129,17 @@ pub struct RecordSegment {
 /// released for records still buffered. The segments are the single source of
 /// truth: the ticket set is derived from them, never stored separately.
 #[derive(Debug, Clone, PartialEq)]
-pub struct LogWriteBatch {
+pub struct SignalWriteBatch<T> {
     pub origin: BatchOrigin,
-    pub records: WriteBatch<LogRecord>,
+    pub records: WriteBatch<T>,
     segments: Vec<RecordSegment>,
 }
 
-impl LogWriteBatch {
+impl<T> SignalWriteBatch<T> {
     /// Builds a batch and checks that the segments partition its records
     /// exactly. A mismatch would misattribute durability tickets, so it is a
     /// programming error rather than a recoverable state.
-    pub fn new(
-        origin: BatchOrigin,
-        records: WriteBatch<LogRecord>,
-        segments: Vec<RecordSegment>,
-    ) -> Self {
+    pub fn new(origin: BatchOrigin, records: WriteBatch<T>, segments: Vec<RecordSegment>) -> Self {
         let covered: usize = segments.iter().map(|segment| segment.records).sum();
         assert_eq!(
             covered,
@@ -141,7 +157,6 @@ impl LogWriteBatch {
         }
     }
 
-    /// Ordered ticket partition of [`LogWriteBatch::records`].
     pub fn segments(&self) -> &[RecordSegment] {
         &self.segments
     }
@@ -160,12 +175,16 @@ impl LogWriteBatch {
     }
 }
 
+pub type LogWriteBatch = SignalWriteBatch<LogRecord>;
+pub type SpanWriteBatch = SignalWriteBatch<SpanRecord>;
+
 /// Commands consumed by the single SQLite writer. Insert variants carry fully
 /// formed storage batches produced by the insert batcher; the writer may
 /// commit consecutive insert commands together in one transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub enum WriteCommand {
     InsertLogs(LogWriteBatch),
+    InsertSpans(SpanWriteBatch),
     Flush,
     Maintenance(MaintenanceOperation),
 }
@@ -175,6 +194,7 @@ impl WriteCommand {
     pub fn record_count(&self) -> usize {
         match self {
             Self::InsertLogs(batch) => batch.records.len(),
+            Self::InsertSpans(batch) => batch.records.len(),
             _ => 0,
         }
     }
@@ -182,6 +202,7 @@ impl WriteCommand {
     pub const fn kind(&self) -> &'static str {
         match self {
             Self::InsertLogs(_) => "insert_logs",
+            Self::InsertSpans(_) => "insert_spans",
             Self::Flush => "flush",
             Self::Maintenance(operation) => operation.as_str(),
         }
@@ -233,19 +254,41 @@ impl fmt::Display for CheckpointMode {
     }
 }
 
+/// Per-signal age windows for one prune pass.
+///
+/// `None` disables pruning for that signal; the two signals are independent so
+/// one can be retained longer than the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct PruneWindows {
+    pub logs: Option<Duration>,
+    pub spans: Option<Duration>,
+}
+
+impl PruneWindows {
+    #[must_use]
+    pub const fn new(logs: Option<Duration>, spans: Option<Duration>) -> Self {
+        Self { logs, spans }
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.logs.is_none() && self.spans.is_none()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MaintenanceOperation {
     Analyze,
     Checkpoint(CheckpointMode),
     Vacuum,
     RebuildFts,
-    /// Age-based prune of log events.
+    /// Age-based prune of log events and spans with per-signal windows.
     ///
-    /// The SQLite writer interprets the window at execution time (cutoff =
+    /// The SQLite writer interprets the windows at execution time (cutoff =
     /// now − window), so a long-queued prune never deletes data newer than
-    /// the configured window. Disabled pruning is represented by not
-    /// scheduling the operation at all.
-    Prune(Duration),
+    /// the configured window. Disabled pruning is represented by `None` for
+    /// that signal (or by not scheduling the operation at all).
+    Prune(PruneWindows),
 }
 
 impl MaintenanceOperation {
@@ -284,8 +327,10 @@ mod tests {
     fn sample_log_write(records: usize) -> LogWriteBatch {
         LogWriteBatch::new(
             BatchOrigin {
-                resource: Some(Resource::new(vec![("service.name", "test").into()])),
-                schema_url: "https://example.test".to_owned(),
+                resource: Some(Arc::new(Resource::new(vec![
+                    ("service.name", "test").into(),
+                ]))),
+                schema_url: Arc::from("https://example.test"),
             },
             WriteBatch::from_vec((0..records).map(|_| LogRecord::default()).collect()),
             vec![RecordSegment {
@@ -316,7 +361,11 @@ mod tests {
             "optimize"
         );
         assert_eq!(
-            WriteCommand::Maintenance(MaintenanceOperation::Prune(Duration::from_secs(1))).kind(),
+            WriteCommand::Maintenance(MaintenanceOperation::Prune(PruneWindows::new(
+                Some(Duration::from_secs(1)),
+                None,
+            )))
+            .kind(),
             "purge"
         );
     }
@@ -333,6 +382,20 @@ mod tests {
             WriteCommand::InsertLogs(sample_log_write(3)).record_count(),
             3
         );
+        let spans = WriteCommand::InsertSpans(SpanWriteBatch::new(
+            BatchOrigin::default(),
+            WriteBatch::from_vec(vec![
+                crate::model::SpanRecord::default(),
+                crate::model::SpanRecord::default(),
+            ]),
+            vec![RecordSegment {
+                commit_seq: 3,
+                records: 2,
+                complete: true,
+            }],
+        ));
+        assert_eq!(spans.kind(), "insert_spans");
+        assert_eq!(spans.record_count(), 2);
     }
 
     #[test]
@@ -386,7 +449,10 @@ mod tests {
         assert!(MaintenanceOperation::Checkpoint(CheckpointMode::Full).is_heavy());
         assert!(MaintenanceOperation::Vacuum.is_heavy());
         assert!(MaintenanceOperation::RebuildFts.is_heavy());
-        assert!(MaintenanceOperation::Prune(Duration::from_secs(1)).is_heavy());
+        assert!(
+            MaintenanceOperation::Prune(PruneWindows::new(Some(Duration::from_secs(1)), None,))
+                .is_heavy()
+        );
     }
 
     #[test]
@@ -414,6 +480,16 @@ mod tests {
         let mut flush = IngestMessage::Flush;
         flush.set_commit_seq(11);
         assert_eq!(flush.commit_seq(), None);
+
+        let mut traces = IngestMessage::Traces(SpanChunk {
+            origin: BatchOrigin::default(),
+            records: vec![crate::model::SpanRecord::default()],
+            commit_seq: 0,
+        });
+        assert_eq!(traces.commit_seq(), Some(0));
+        assert_eq!(traces.record_count(), 1);
+        traces.set_commit_seq(9);
+        assert_eq!(traces.commit_seq(), Some(9));
     }
 
     #[test]

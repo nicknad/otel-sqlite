@@ -17,7 +17,7 @@ use crate::error::StorageError;
 const HEX: &[u8; 16] = b"0123456789abcdef";
 
 const SQL_INSERT_RESOURCE: &str = "
-INSERT INTO log_resource (id, service_name, host_name, schema_url, attributes_json)
+INSERT INTO resource (id, service_name, host_name, schema_url, attributes_json)
 VALUES (?1, ?2, ?3, ?4, ?5)
 ON CONFLICT (id) DO NOTHING";
 

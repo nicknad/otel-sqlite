@@ -41,6 +41,13 @@ const COVERED_MESSAGES: &[&str] = &[
     "opentelemetry.proto.logs.v1.ResourceLogs",
     "opentelemetry.proto.logs.v1.ScopeLogs",
     "opentelemetry.proto.logs.v1.LogRecord",
+    "opentelemetry.proto.collector.trace.v1.ExportTraceServiceRequest",
+    "opentelemetry.proto.trace.v1.ResourceSpans",
+    "opentelemetry.proto.trace.v1.ScopeSpans",
+    "opentelemetry.proto.trace.v1.Span",
+    "opentelemetry.proto.trace.v1.Span.Event",
+    "opentelemetry.proto.trace.v1.Span.Link",
+    "opentelemetry.proto.trace.v1.Status",
     "opentelemetry.proto.resource.v1.Resource",
     "opentelemetry.proto.common.v1.InstrumentationScope",
     "opentelemetry.proto.common.v1.KeyValue",
@@ -49,12 +56,16 @@ const COVERED_MESSAGES: &[&str] = &[
     "opentelemetry.proto.common.v1.KeyValueList",
 ];
 
-/// Messages present in the vendored protos that carry no log data this sink
-/// stores. Each needs a reason, so a new message cannot slip in unexplained.
+/// Messages present in the vendored protos that carry no stored telemetry.
+/// Each needs a reason, so a new message cannot slip in unexplained.
 const EXCLUDED_MESSAGES: &[(&str, &str)] = &[
     (
         "opentelemetry.proto.logs.v1.LogsData",
         "canonical container for file embeds and non-OTLP transports; the gRPC path delivers ExportLogsServiceRequest, so it is compiled but never instantiated",
+    ),
+    (
+        "opentelemetry.proto.trace.v1.TracesData",
+        "canonical container for file embeds and non-OTLP transports; the gRPC path delivers ExportTraceServiceRequest, so it is compiled but never instantiated",
     ),
     (
         "opentelemetry.proto.common.v1.EntityRef",
@@ -62,11 +73,19 @@ const EXCLUDED_MESSAGES: &[(&str, &str)] = &[
     ),
     (
         "opentelemetry.proto.collector.logs.v1.ExportLogsServiceResponse",
-        "response carries no log data; the sink answers with an empty success or an error status",
+        "wire response envelope; carries no telemetry data to store",
     ),
     (
         "opentelemetry.proto.collector.logs.v1.ExportLogsPartialSuccess",
-        "partial-success bookkeeping; this sink rejects or accepts whole requests, so it never populates it",
+        "partial-success bookkeeping; carries no telemetry data to store",
+    ),
+    (
+        "opentelemetry.proto.collector.trace.v1.ExportTraceServiceResponse",
+        "wire response envelope; carries no span data to store",
+    ),
+    (
+        "opentelemetry.proto.collector.trace.v1.ExportTracePartialSuccess",
+        "partial-success bookkeeping; carries no span data to store",
     ),
 ];
 
@@ -82,14 +101,20 @@ const CLASSIFICATIONS: &[&str] = &[
 const TSV: &str = "docs/models/traceability.tsv";
 const MATRIX: &str = "docs/models/fidelity-matrix.md";
 
-/// Tables that hold the log model. Anything else in the schema must be listed
-/// in `NON_MODEL_TABLES` with a reason.
-const MODEL_TABLES: &[&str] = &["log_resource", "log_event"];
+/// Tables that hold the stored telemetry model. Anything else in the schema
+/// must be listed in `NON_MODEL_TABLES` with a reason.
+const MODEL_TABLES: &[&str] = &["resource", "log_event", "span"];
 
-const NON_MODEL_TABLES: &[(&str, &str)] = &[(
-    "schema_migrations",
-    "migration ledger maintained by the migrator, not log data",
-)];
+const NON_MODEL_TABLES: &[(&str, &str)] = &[
+    (
+        "schema_migrations",
+        "migration ledger maintained by the migrator, not stored telemetry",
+    ),
+    (
+        "search_index_state",
+        "derived search-index bookkeeping, not stored telemetry",
+    ),
+];
 
 #[derive(Debug)]
 struct Row {
@@ -161,6 +186,8 @@ fn proto_fields() -> BTreeMap<String, Vec<String>> {
     for file in [
         "collector/logs/v1/logs_service.proto",
         "logs/v1/logs.proto",
+        "collector/trace/v1/trace_service.proto",
+        "trace/v1/trace.proto",
         "common/v1/common.proto",
         "resource/v1/resource.proto",
     ] {
@@ -170,8 +197,8 @@ fn proto_fields() -> BTreeMap<String, Vec<String>> {
         parse_proto(&source, &mut messages);
     }
     assert!(
-        messages.len() >= 12,
-        "expected at least 12 messages from the vendored protos, parsed {}",
+        messages.len() >= 20,
+        "expected at least 20 messages from the vendored protos, parsed {}",
         messages.len()
     );
     messages
@@ -217,7 +244,9 @@ fn parse_proto(source: &str, messages: &mut BTreeMap<String, Vec<String>>) {
                 .take_while(|character| character.is_alphanumeric() || *character == '_')
                 .collect::<String>();
             depth += braces(line);
-            let qualified = if package.is_empty() {
+            let qualified = if let Some((parent, _)) = stack.last() {
+                format!("{parent}.{name}")
+            } else if package.is_empty() {
                 name.clone()
             } else {
                 format!("{package}.{name}")
@@ -325,14 +354,17 @@ fn columns_of(conn: &Connection, table: &str) -> Vec<String> {
         .collect()
 }
 
-/// Columns of the read-side view, which must all be projections of stored
+/// Columns of each read-side view, which must all be projections of stored
 /// columns rather than a second model.
-fn view_columns() -> Vec<String> {
+fn view_columns() -> Vec<(&'static str, Vec<String>)> {
     let directory = tempfile::tempdir().expect("create scratch directory");
     let database = directory.path().join("view.db");
     let mut conn = Connection::open(&database).expect("open scratch database");
     migrate_up_to(&mut conn, current_version()).expect("apply migrations");
-    columns_of(&conn, "logs")
+    vec![
+        ("logs", columns_of(&conn, "logs")),
+        ("spans", columns_of(&conn, "spans")),
+    ]
 }
 
 // ------------------------------------------------------------- the counters
@@ -348,8 +380,9 @@ fn ingress_counter_reasons() -> BTreeSet<String> {
     files.sort();
     for path in files {
         let source = std::fs::read_to_string(&path).expect("read ingress mapping source");
-        // Two shapes: the counter macro carries the label inline, and the id
-        // parser receives it as an argument at the call site.
+        // Three shapes: the counter macro carries the label inline, the id
+        // parser receives it at the call site, and direct loss calls pass it
+        // as their second argument.
         for marker in ["\"reason\" => \"", "into_id(\""] {
             for line in source.lines() {
                 let Some(position) = line.find(marker) else {
@@ -363,6 +396,23 @@ fn ingress_counter_reasons() -> BTreeSet<String> {
                 if !reason.is_empty() && !reason.contains(' ') {
                     reasons.insert(reason);
                 }
+            }
+        }
+        for line in source.lines() {
+            let Some(position) = line.find("record_loss(") else {
+                continue;
+            };
+            let rest = &line[position + "record_loss(".len()..];
+            let Some(open) = rest.find('"') else {
+                continue;
+            };
+            let after = &rest[open + 1..];
+            let reason: String = after
+                .chars()
+                .take_while(|character| *character != '"')
+                .collect();
+            if !reason.is_empty() && !reason.contains(' ') {
+                reasons.insert(reason);
             }
         }
     }
@@ -488,7 +538,11 @@ fn assert_every_column_is_produced(columns: &BTreeSet<String>, rows: &[Row]) {
 /// the name of the stored column it projects.
 const VIEW_ALIASES: &[(&str, &str)] = &[("resource_schema_url", "schema_url")];
 
-fn assert_view_columns_are_projections(view: &[String], columns: &BTreeSet<String>, rows: &[Row]) {
+fn assert_view_columns_are_projections(
+    views: &[(&str, Vec<String>)],
+    columns: &BTreeSet<String>,
+    rows: &[Row],
+) {
     let names: BTreeSet<&str> = columns
         .iter()
         .filter_map(|column| column.split_once('.').map(|(_, name)| name))
@@ -506,14 +560,16 @@ fn assert_view_columns_are_projections(view: &[String], columns: &BTreeSet<Strin
         );
         produced.insert(alias);
     }
-    let missing: Vec<&String> = view
-        .iter()
-        .filter(|column| !produced.contains(column.as_str()))
-        .collect();
-    assert!(
-        missing.is_empty(),
-        "the `logs` view exposes columns with no stored source: {missing:?}"
-    );
+    for (view, view_columns) in views {
+        let missing: Vec<&String> = view_columns
+            .iter()
+            .filter(|column| !produced.contains(column.as_str()))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "the `{view}` view exposes columns with no stored source: {missing:?}"
+        );
+    }
 }
 
 fn assert_loss_counters_match_the_ingress(rows: &[Row]) {
@@ -580,7 +636,7 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 fn generate_matrix(rows: &[Row]) -> String {
     let mut out = String::new();
     out.push_str("<!-- GENERATED FILE - do not edit by hand. -->\n");
-    out.push_str("# OTLP logs: mapping fidelity matrix\n\n");
+    out.push_str("# OTLP logs and traces: mapping fidelity matrix\n\n");
     out.push_str("What happens to every field of the vendored OTLP protobufs on its way into\n");
     out.push_str("the domain model and the SQLite schema. Generated from\n");
     out.push_str(
@@ -612,7 +668,7 @@ fn generate_matrix(rows: &[Row]) -> String {
     let _ = writeln!(out, "| **total rows** | **{}** |", rows.len());
     out.push_str("\nRows, not fields: one proto field fans out when persistence denormalizes\n");
     out.push_str(
-        "it (a scope's name, version and attributes all land on every `log_event` row).\n\n",
+        "it (a scope's name, version and attributes land on every `log_event` or `span` row).\n\n",
     );
 
     out.push_str("## Message coverage\n\n");
@@ -693,7 +749,10 @@ fn short_name(qualified: &str) -> &str {
 /// preview neither. This page embeds the four diagrams as fenced blocks so the
 /// diagrams are visible where people actually read the repository.
 const DIAGRAM_SOURCES: &[(&str, &str)] = &[
-    ("Wire model: how an OTLP logs export nests", "wire.mmd"),
+    (
+        "Wire model: how OTLP logs and traces exports nest",
+        "wire.mmd",
+    ),
     (
         "Domain model: the in-memory types and the module owning each",
         "domain.mmd",

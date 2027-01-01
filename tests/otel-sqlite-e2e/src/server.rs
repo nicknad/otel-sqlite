@@ -226,18 +226,19 @@ impl EmbeddedServer {
         let addr: SocketAddr = ingress_config.socket_addr()?;
 
         // The harness owns its transport lifecycle: it drives the same
-        // production logs service on its own listener and stops it on its own
-        // signal — or when the real watchdog halts ingestion.
-        let logs = pipeline
-            .logs_service()
-            .map_err(|error| anyhow::anyhow!("failed to build the logs service: {error}"))?;
+        // production logs and traces services on its own listener and stops it
+        // on its own signal — or when the real watchdog halts ingestion.
+        let ingress_services = pipeline
+            .services()
+            .map_err(|error| anyhow::anyhow!("failed to build the OTLP services: {error}"))?;
         let mut halt_rx = pipeline.halt_signal();
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let max_concurrent_streams = ingress_config.max_concurrent_streams;
         let serve_handle = tokio::spawn(async move {
             Server::builder()
                 .max_concurrent_streams(max_concurrent_streams)
-                .add_service(logs)
+                .add_service(ingress_services.logs)
+                .add_service(ingress_services.traces)
                 .serve_with_shutdown(addr, async move {
                     tokio::select! {
                         _ = shutdown_rx.changed() => {},

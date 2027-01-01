@@ -1,6 +1,6 @@
 //! gRPC server bootstrap for the OTLP ingress.
 //!
-//! `serve` wires the logs service to the bounded ingest queue
+//! `serve` wires both OTLP services to the bounded ingest queue
 //! and blocks until the OS shutdown signal arrives (or an external halt
 //! signal fires, see [`serve_with_shutdown`]), with a drain deadline so
 //! in-flight exports finish but a hung connection cannot delay shutdown
@@ -23,7 +23,10 @@ use crate::error::IngressError;
 use crate::health::{new_health, spawn_health_monitor};
 use crate::logs::LogsIngress;
 use crate::mapping::pb::collector::logs::v1::logs_service_server::LogsServiceServer;
+use crate::mapping::pb::collector::trace::v1::trace_service_server::TraceServiceServer;
+use crate::service::IngressCore;
 use crate::shutdown::{shutdown_signal, wait_for_halt};
+use crate::traces::TracesIngress;
 
 pub async fn serve(
     config: IngressConfig,
@@ -54,6 +57,50 @@ pub async fn serve_with_shutdown(
 /// process-wide stream/mapping limits.
 pub type IngressLogsService = InterceptedService<LogsServiceServer<LogsIngress>, BearerInterceptor>;
 
+/// The production-equivalent OTLP traces service with the same transport and
+/// authentication contract as the logs service.
+pub type IngressTracesService =
+    InterceptedService<TraceServiceServer<TracesIngress>, BearerInterceptor>;
+
+pub struct IngressServices {
+    pub logs: IngressLogsService,
+    pub traces: IngressTracesService,
+}
+
+fn logs_service_with_core(core: IngressCore, interceptor: BearerInterceptor) -> IngressLogsService {
+    let max_recv_msg_size = core.config.max_recv_msg_size;
+    let service = LogsServiceServer::new(LogsIngress::with_core(core))
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .max_decoding_message_size(max_recv_msg_size);
+    InterceptedService::new(service, interceptor)
+}
+
+fn traces_service_with_core(
+    core: IngressCore,
+    interceptor: BearerInterceptor,
+) -> IngressTracesService {
+    let max_recv_msg_size = core.config.max_recv_msg_size;
+    let service = TraceServiceServer::new(TracesIngress::with_core(core))
+        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
+        .max_decoding_message_size(max_recv_msg_size);
+    InterceptedService::new(service, interceptor)
+}
+
+/// Builds both OTLP services on one shared ingress core, so the configured
+/// stream, mapping and admission limits stay process-wide.
+pub fn services(
+    config: &IngressConfig,
+    queue: IngestSender,
+    commit: Arc<CommitLedger>,
+    interceptor: BearerInterceptor,
+) -> IngressServices {
+    let core = IngressCore::new(queue, Arc::new(config.clone()), commit);
+    IngressServices {
+        logs: logs_service_with_core(core.clone(), interceptor.clone()),
+        traces: traces_service_with_core(core, interceptor),
+    }
+}
+
 /// Builds the OTLP logs service without any transport, TLS, or health wiring.
 ///
 /// This is the reusable assembly used by [`serve`] and by external benchmarks
@@ -65,13 +112,8 @@ pub fn logs_service(
     commit: Arc<CommitLedger>,
     interceptor: BearerInterceptor,
 ) -> IngressLogsService {
-    // The OTLP spec expects receivers to accept gzip and the OpenTelemetry
-    // Collector's exporters send it by default; without this the request is
-    // rejected as a permanent `Unimplemented` error and data is lost.
-    let service = LogsServiceServer::new(LogsIngress::new(queue, Arc::new(config.clone()), commit))
-        .accept_compressed(tonic::codec::CompressionEncoding::Gzip)
-        .max_decoding_message_size(config.max_recv_msg_size);
-    InterceptedService::new(service, interceptor)
+    let core = IngressCore::new(queue, Arc::new(config.clone()), commit);
+    logs_service_with_core(core, interceptor)
 }
 
 async fn run(
@@ -102,7 +144,10 @@ async fn run(
         BearerInterceptor::new(config.auth.as_ref().map(|auth| auth.token_file.as_path()))
             .map_err(|error| IngressError::Auth(error.to_string()))?;
 
-    let logs_service = logs_service(&config, queue, commit, auth_interceptor);
+    let IngressServices {
+        logs: logs_service,
+        traces: traces_service,
+    } = services(&config, queue, commit, auth_interceptor);
 
     // grpc.health.v1: statuses track `readiness` once per second and flip to
     // NOT_SERVING on shutdown before the drain deadline starts.
@@ -141,6 +186,7 @@ async fn run(
         result = server
             .add_service(health_service)
             .add_service(logs_service)
+            .add_service(traces_service)
             .serve_with_shutdown(addr, async move {
                 let _ = signal_rx.changed().await;
             }) =>

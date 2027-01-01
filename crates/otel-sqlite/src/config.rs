@@ -207,6 +207,8 @@ impl Config {
             "max_attribute_value_bytes": self.ingress.max_attribute_value_bytes,
             "max_body_bytes": self.ingress.max_body_bytes,
             "max_scope_metadata_expansion_bytes": self.ingress.max_scope_metadata_expansion_bytes,
+            "max_span_events_per_span": self.ingress.max_span_events_per_span,
+            "max_span_links_per_span": self.ingress.max_span_links_per_span,
             "max_db_bytes": self.storage.max_db_bytes,
             "shutdown_timeout_ms": self.ingress.shutdown_timeout.as_millis(),
             "admission_policy": self.ingress.admission_policy.as_str(),

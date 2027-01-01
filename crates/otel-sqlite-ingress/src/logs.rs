@@ -3,93 +3,42 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use otel_sqlite_core::storage::{CommitLedger, DurabilityMode, TicketState};
-use tokio::sync::Semaphore;
+use otel_sqlite_core::storage::CommitLedger;
 use tonic::{Request, Response, Status};
 
 use crate::IngestSender;
-use crate::admission::{self, AdmissionPolicy};
-use crate::config::{IngressConfig, MAPPING_TIMEOUT};
+use crate::config::IngressConfig;
 use crate::enqueue::{EnqueueOutcome, enqueue, ensure_chunks_fit};
-use crate::mapping::budget::{MappingBudget, MappingError};
+use crate::mapping::Signal;
 use crate::mapping::logs::{map_chunks, validate_request};
 use crate::mapping::pb::collector::logs::v1::{
     ExportLogsPartialSuccess, ExportLogsServiceRequest, ExportLogsServiceResponse,
     logs_service_server::LogsService,
 };
+use crate::service::{AckOutcome, IngressCore};
 
 #[derive(Debug, Clone)]
 pub struct LogsIngress {
-    queue: IngestSender,
-    config: Arc<IngressConfig>,
-    /// Durability-ticket book shared with the storage pipeline. Every enqueue
-    /// path issues tickets here, independent of the acknowledgement policy.
-    commit: Arc<CommitLedger>,
-    /// Selected once from `IngressConfig::durability_mode`; the two variants
-    /// are the only acknowledgement policies the pipeline supports.
-    ack: AckPolicy,
-    /// Process-wide export concurrency guard shared by every connection;
-    /// the HTTP/2 `max_concurrent_streams` setting is per connection, so this
-    /// is what bounds in-flight exports across all connections.
-    stream_limit: Arc<Semaphore>,
-    /// Process-wide budget for proto→model mapping jobs. Because tokio
-    /// cannot cancel `spawn_blocking`, the permit is held by the blocking
-    /// closure rather than this request future; a timed-out export therefore
-    /// frees its stream slot while its mapping job stays counted.
-    mapping_budget: MappingBudget,
-    /// Shared queue-wait estimator for the admission-shed policies.
-    estimator: std::sync::Arc<admission::WaitEstimator>,
-}
-
-#[derive(Debug, Clone)]
-enum AckPolicy {
-    /// Hold the response until the writer's contiguous watermark covers
-    /// every accepted ticket.
-    Commit { ledger: Arc<CommitLedger> },
-    /// Acknowledge as soon as the chunks entered the bounded ingest queue.
-    Enqueue,
+    pub(crate) core: IngressCore,
 }
 
 impl LogsIngress {
     pub fn new(queue: IngestSender, config: Arc<IngressConfig>, commit: Arc<CommitLedger>) -> Self {
-        // The transport's per-connection stream cap does not bound memory
-        // across connections; this process-wide semaphore does. `run` builds
-        // one service per server, so constructing the limit here is enough.
-        let stream_limit = Arc::new(Semaphore::new(
-            usize::try_from(config.max_concurrent_streams)
-                .unwrap_or(usize::MAX)
-                .max(1),
-        ));
-        let mapping_budget = MappingBudget::new(config.mapping_concurrency, MAPPING_TIMEOUT);
-        let ack = AckPolicy::new(config.durability_mode, Arc::clone(&commit));
         Self {
-            queue,
-            config,
-            commit,
-            ack,
-            stream_limit,
-            mapping_budget,
-            estimator: std::sync::Arc::new(admission::WaitEstimator::default()),
+            core: IngressCore::new(queue, config, commit),
         }
     }
-}
 
-impl AckPolicy {
-    fn new(mode: DurabilityMode, commit: Arc<CommitLedger>) -> Self {
-        match mode {
-            DurabilityMode::Commit => Self::Commit { ledger: commit },
-            DurabilityMode::Enqueue => Self::Enqueue,
-        }
+    pub(crate) fn with_core(core: IngressCore) -> Self {
+        Self { core }
     }
 
     async fn finish(&self, outcome: EnqueueOutcome) -> Result<ExportLogsServiceResponse, Status> {
-        if outcome.accepted == 0 {
-            return finish_nothing_accepted(&outcome);
-        }
-        match self {
-            Self::Commit { ledger } => finish_commit(ledger, outcome).await,
-            Self::Enqueue => Ok(finish_enqueue(outcome)),
-        }
+        let ack = self.core.finish_ack(outcome, Signal::Logs).await?;
+        Ok(match ack {
+            AckOutcome::Complete => ExportLogsServiceResponse::default(),
+            AckOutcome::Partial { rejected, message } => partial_success(rejected, message),
+        })
     }
 }
 
@@ -104,30 +53,14 @@ impl LogsService for LogsIngress {
     ) -> Result<Response<ExportLogsServiceResponse>, Status> {
         let started = Instant::now();
         ::metrics::counter!("otlp_requests_total", "signal" => "logs").increment(1);
-
-        if metadata_capture_enabled() {
-            let metadata = request.metadata();
-            let grpc_timeout = metadata
-                .get("grpc-timeout")
-                .map(|value| value.to_str().unwrap_or("<binary>").to_owned());
-            let keys: Vec<&str> = metadata
-                .iter()
-                .map(|entry| match entry {
-                    tonic::metadata::KeyAndValueRef::Ascii(key, _) => key.as_str(),
-                    tonic::metadata::KeyAndValueRef::Binary(key, _) => key.as_str(),
-                })
-                .collect();
-            eprintln!(
-                "{{\"capture\":\"metadata\",\"grpc_timeout\":{grpc_timeout:?},\"keys\":{keys:?}}}"
-            );
-        }
+        crate::service::capture_metadata(request.metadata());
 
         let grpc_timeout = request
             .metadata()
             .get("grpc-timeout")
             .and_then(|value| value.to_str().ok())
-            .and_then(admission::parse_grpc_timeout);
-        if let Some(status) = self.admission_check(grpc_timeout) {
+            .and_then(crate::admission::parse_grpc_timeout);
+        if let Some(status) = self.core.admission_check(grpc_timeout, Signal::Logs) {
             return Err(status);
         }
 
@@ -148,50 +81,7 @@ impl LogsService for LogsIngress {
     }
 }
 
-/// Whether per-request metadata capture lines are enabled. Read once;
-/// diagnostic runs only.
-fn metadata_capture_enabled() -> bool {
-    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("OTEL_SQLITE_DUMP_METADATA").is_ok())
-}
-
 impl LogsIngress {
-    /// Rejects the request whole when the active policy's budget cannot
-    /// fit the estimated queue wait. Fails open: no measurement, no
-    /// shed; a deadline policy without a `grpc-timeout` header behaves
-    /// like `None`.
-    fn admission_check(&self, grpc_timeout: Option<std::time::Duration>) -> Option<Status> {
-        let policy = self.config.admission_policy;
-        if policy == AdmissionPolicy::None {
-            return None;
-        }
-        let budget = match policy {
-            AdmissionPolicy::Occupancy => Some(self.config.admit_max_wait),
-            AdmissionPolicy::Deadline => grpc_timeout,
-            AdmissionPolicy::None => None,
-        }?;
-        self.estimator.note_arrival(
-            otel_sqlite_core::time::monotonic_millis(),
-            self.commit.watermark().committed_through,
-        );
-        let outstanding = self.commit.outstanding_tickets();
-        let est = self.estimator.estimated_wait(outstanding)?;
-        ::metrics::histogram!("otlp_admission_estimated_wait", "signal" => "logs")
-            .record(est.as_secs_f64());
-        if est <= budget {
-            admission::diag_decision(policy, outstanding, est, budget, true);
-            return None;
-        }
-        ::metrics::counter!(
-            "otlp_admission_shed_total",
-            "signal" => "logs",
-            "policy" => policy.as_str()
-        )
-        .increment(1);
-        admission::diag_decision(policy, outstanding, est, budget, false);
-        Some(admission::shed_status(outstanding, est, budget))
-    }
-
     pub(crate) async fn handle(
         &self,
         request: ExportLogsServiceRequest,
@@ -201,27 +91,13 @@ impl LogsIngress {
             return Ok(ExportLogsServiceResponse::default());
         }
 
-        // Process-wide export concurrency: the transport's per-connection
-        // stream cap is not enough to bound in-flight memory across
-        // connections. An *owned* permit is used so it can follow the request
-        // into the detached enqueue task below, keeping the bound even if the
-        // handler future is cancelled mid-enqueue. Acquirable unless the
-        // semaphore is closed, which never happens here.
-        let permit = Arc::clone(&self.stream_limit)
-            .acquire_owned()
-            .await
-            .map_err(|_| Status::internal("log stream limiter is closed"))?;
+        let permit = self.core.acquire_stream(Signal::Logs).await?;
 
-        // Request-level counting and validation run on the blocking pool with
-        // the CPU-heavy mapping: the async path only ever does channel and
-        // ledger work, so a walk of borrowed proto fields cannot stall a tokio
-        // worker. The record and chunk caps are checked before mapping
-        // allocates any model values.
-        let limits = Arc::clone(&self.config);
-        let capacity = self.queue.capacity();
+        let limits = Arc::clone(&self.core.config);
+        let capacity = self.core.queue.capacity();
         let work = self
-            .mapping_budget
-            .run(move || {
+            .core
+            .run_mapping(Signal::Logs, move || {
                 let _span = tracing::info_span!("map").entered();
                 #[cfg(feature = "alloc-instrument")]
                 let _phase = otel_sqlite_test_support::alloc_instrument::PhaseGuard::enter(
@@ -230,40 +106,18 @@ impl LogsIngress {
                 let shape = validate_request(&resource_logs, &limits)?;
                 ::metrics::counter!("otlp_records_received_total", "signal" => "logs")
                     .increment(shape.records as u64);
-                // Every group may be empty; mapping would only drop them.
                 if shape.records == 0 {
                     return Ok(Vec::new());
                 }
-                // A request that can never fit is permanent, so reject it
-                // before paying the mapping cost.
                 ensure_chunks_fit(shape.chunks, capacity)?;
                 map_chunks(resource_logs)
             })
-            .await
-            .map_err(|error| match error {
-                MappingError::Timeout => {
-                    ::metrics::counter!("otlp_mapping_timeout_total", "signal" => "logs")
-                        .increment(1);
-                    Status::unavailable("log mapping timed out")
-                }
-                MappingError::Closed => Status::internal("log mapping budget is closed"),
-                MappingError::Join(error) => {
-                    Status::internal(format!("log mapping task failed: {error}"))
-                }
-            })?
+            .await?
             .map_err(|error| Status::invalid_argument(error.to_string()))?;
 
-        // Enqueue runs on the blocking pool, not the async worker: it acquires
-        // the process-wide admission gate and can briefly wait on it under
-        // contention, so keeping it off the tokio workers stops one busy export
-        // from stalling unrelated RPCs. It is deliberately not wrapped in the
-        // mapping timeout — cancelling `spawn_blocking` is impossible, and a
-        // timed-out enqueue that then completed would break all-or-nothing.
-        // The owned concurrency permit moves into the task so the export bound
-        // holds for the whole enqueue even if this future is dropped.
         let outcome = {
-            let queue = self.queue.clone();
-            let ledger = Arc::clone(&self.commit);
+            let queue = self.core.queue.clone();
+            let ledger = Arc::clone(&self.core.commit);
             tokio::task::spawn_blocking(move || {
                 let _permit = permit;
                 let _span = tracing::info_span!("enqueue").entered();
@@ -278,113 +132,8 @@ impl LogsIngress {
             .map_err(|error| Status::invalid_argument(error.to_string()))?
         };
 
-        self.ack.finish(outcome).await
+        self.finish(outcome).await
     }
-}
-
-/// A request with no accepted chunk cannot wait for a durable commit: report
-/// backpressure or shutdown immediately.
-fn finish_nothing_accepted(outcome: &EnqueueOutcome) -> Result<ExportLogsServiceResponse, Status> {
-    if outcome.disconnected {
-        return Err(Status::unavailable("ingress queue is closed"));
-    }
-    if outcome.rejected > 0 {
-        warn_backpressure(outcome);
-        return Err(Status::unavailable("ingress queue is full"));
-    }
-    Ok(ExportLogsServiceResponse::default())
-}
-
-/// Turns an enqueue outcome into the wire response for `durability=commit`.
-///
-/// A partially accepted request is reported with OTLP `partial_success`:
-/// records that committed are not retried, so a retrying exporter cannot
-/// duplicate them. `UNAVAILABLE` means the pipeline shut down before any
-/// record settled; quarantined records are reported as `partial_success`
-/// because retrying cannot help.
-async fn finish_commit(
-    ledger: &CommitLedger,
-    outcome: EnqueueOutcome,
-) -> Result<ExportLogsServiceResponse, Status> {
-    let Some(ticket) = outcome.last_ticket() else {
-        return finish_nothing_accepted(&outcome);
-    };
-    let watermark = ledger.wait_watermark(ticket).await;
-
-    let mut committed = 0u64;
-    let mut any_failed = false;
-    for (ticket, records) in &outcome.tickets {
-        // Once every accepted record is accounted for, no remaining ticket
-        // can change `rejected`.
-        if committed == outcome.accepted {
-            break;
-        }
-        match ledger.state(*ticket) {
-            TicketState::Completed => committed += records,
-            TicketState::Failed { progress } => {
-                committed += progress.committed;
-                any_failed = true;
-            }
-            TicketState::Unsettled { progress } => {
-                committed += progress.committed;
-            }
-        }
-    }
-
-    let rejected = outcome.total_records.saturating_sub(committed);
-    if rejected == 0 {
-        return Ok(ExportLogsServiceResponse::default());
-    }
-    if any_failed || committed > 0 {
-        tracing::warn!(accepted = committed, rejected, "export partially accepted");
-        ::metrics::counter!(
-            "otlp_records_rejected_total",
-            "signal" => "logs",
-            "reason" => if any_failed { "quarantined" } else { "not_committed" }
-        )
-        .increment(rejected);
-        return Ok(partial_success(
-            rejected,
-            "storage accepted part of the request; retry only the rejected records",
-        ));
-    }
-
-    let message = if watermark.closed {
-        "storage pipeline shut down before commit"
-    } else {
-        "storage pipeline did not commit the request"
-    };
-    Err(Status::unavailable(message))
-}
-
-/// Turns an enqueue outcome into the wire response for `durability=enqueue`.
-///
-/// A tail that could not be queued is reported as rejected without asking the
-/// sender to resend the chunks that were queued.
-fn finish_enqueue(outcome: EnqueueOutcome) -> ExportLogsServiceResponse {
-    if outcome.rejected > 0 {
-        warn_backpressure(&outcome);
-        ::metrics::counter!(
-            "otlp_records_rejected_total",
-            "signal" => "logs",
-            "reason" => "queue"
-        )
-        .increment(outcome.rejected);
-        return partial_success(
-            outcome.rejected,
-            "ingress accepted part of the request; retry only the rejected records",
-        );
-    }
-
-    ExportLogsServiceResponse::default()
-}
-
-fn warn_backpressure(outcome: &EnqueueOutcome) {
-    tracing::warn!(
-        accepted = outcome.accepted,
-        rejected = outcome.rejected,
-        "ingress queue backpressure"
-    );
 }
 
 fn partial_success(rejected: u64, message: &str) -> ExportLogsServiceResponse {
@@ -402,6 +151,7 @@ mod tests {
     use super::*;
     use crate::channel;
     use crate::mapping::pb::logs::v1::{LogRecord as ProtoLogRecord, ResourceLogs, ScopeLogs};
+    use otel_sqlite_core::storage::DurabilityMode;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn ingress_with(
@@ -482,7 +232,7 @@ mod tests {
             ..IngressConfig::default()
         });
         let ingress = ingress_with_config(8, config, Arc::clone(&ledger));
-        let probe = ingress.mapping_budget.clone();
+        let probe = ingress.core.mapping_budget.clone();
 
         let handle = tokio::spawn(async move { ingress.handle(request_with(2)).await });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -712,7 +462,6 @@ mod tests {
         ledger.complete(1);
 
         let response = ingress
-            .ack
             .finish(outcome(1, 1, &[(1, 1)]))
             .await
             .expect("a request with a committed chunk must not ask for a full retry");
@@ -728,7 +477,6 @@ mod tests {
         ledger.close();
 
         let response = ingress
-            .ack
             .finish(outcome(2, 0, &[(1, 1), (2, 1)]))
             .await
             .expect("committed records must not be resent");
@@ -745,7 +493,6 @@ mod tests {
         ledger.complete(1);
 
         let response = ingress
-            .ack
             .finish(outcome(2, 0, &[(1, 2)]))
             .await
             .expect("a quarantined ticket is a completed request, not a retryable failure");
@@ -760,7 +507,6 @@ mod tests {
         ledger.close();
 
         let status = ingress
-            .ack
             .finish(outcome(1, 1, &[(1, 1)]))
             .await
             .expect_err("nothing committed must stay retryable");
@@ -775,7 +521,7 @@ mod tests {
         ledger.complete(2);
 
         let handle =
-            tokio::spawn(async move { ingress.ack.finish(outcome(2, 0, &[(1, 1), (2, 1)])).await });
+            tokio::spawn(async move { ingress.finish(outcome(2, 0, &[(1, 1), (2, 1)])).await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         assert!(
             !handle.is_finished(),
@@ -798,7 +544,6 @@ mod tests {
         let (ingress, _) = ingress_with(8, DurabilityMode::Enqueue, ledger);
 
         let response = ingress
-            .ack
             .finish(outcome(1, 1, &[(1, 1)]))
             .await
             .expect("queued records must not be resent");

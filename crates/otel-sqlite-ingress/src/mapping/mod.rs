@@ -1,5 +1,6 @@
 mod common;
 pub mod logs;
+pub mod traces;
 
 pub(crate) mod budget;
 
@@ -25,19 +26,31 @@ pub mod pb {
         }
     }
 
+    pub mod trace {
+        pub mod v1 {
+            tonic::include_proto!("opentelemetry.proto.trace.v1");
+        }
+    }
+
     pub mod collector {
         pub mod logs {
             pub mod v1 {
                 tonic::include_proto!("opentelemetry.proto.collector.logs.v1");
             }
         }
+
+        pub mod trace {
+            pub mod v1 {
+                tonic::include_proto!("opentelemetry.proto.collector.trace.v1");
+            }
+        }
     }
 }
 
 pub(crate) use common::{
-    attribute_value, attributes, check_any_value, check_attributes, check_plain_string,
-    check_scope_expansion, convert_resource, parse_span_id, parse_trace_id, scope_metadata_bytes,
-    timestamp,
+    Signal, any_value_size, attribute_value, attributes, check_any_value, check_attributes,
+    check_plain_string, check_scope_expansion, convert_resource, parse_span_id, parse_trace_id,
+    record_loss, scope_metadata_bytes, timestamp,
 };
 
 // Imported here so the logs mapping module can refer to them as

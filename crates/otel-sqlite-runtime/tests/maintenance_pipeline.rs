@@ -18,7 +18,7 @@ use std::time::Duration;
 use crossbeam_channel::Sender;
 use otel_sqlite_core::model::{LogRecord, Severity};
 use otel_sqlite_core::storage::{
-    BatchOrigin, IngestMessage, InsertBatcherConfig, LogChunk, SyncMode,
+    BatchOrigin, IngestMessage, InsertBatcherConfig, LogChunk, PruneWindows, SyncMode,
 };
 use otel_sqlite_core::unix_nano_now;
 use otel_sqlite_runtime::{MaintenanceConfig, MaintenanceWorker, PurgeSchedule};
@@ -43,7 +43,10 @@ fn storage_config(db_path: std::path::PathBuf) -> StorageConfig {
 fn maintenance_config() -> MaintenanceConfig {
     MaintenanceConfig {
         purge: Some(PurgeSchedule {
-            retention: Duration::from_secs(3_600),
+            retention: PruneWindows::new(
+                Some(Duration::from_secs(3_600)),
+                Some(Duration::from_secs(3_600)),
+            ),
             interval: Duration::from_millis(50),
         }),
         checkpoint_interval: None,

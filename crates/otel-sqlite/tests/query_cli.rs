@@ -10,7 +10,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crossbeam_channel::unbounded;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Resource, Severity};
+use otel_sqlite_core::model::{
+    Attribute, AttributeValue, InstrumentationScope, LogRecord, Resource, Severity,
+};
 use otel_sqlite_core::storage::{BatchOrigin, IngestMessage, LogChunk};
 use otel_sqlite_storage::{Storage, StorageConfig};
 
@@ -20,8 +22,10 @@ fn bin() -> &'static str {
 
 fn sample(service: &str) -> BatchOrigin {
     BatchOrigin {
-        resource: Some(Resource::new(vec![("service.name", service).into()])),
-        schema_url: String::new(),
+        resource: Some(Arc::new(Resource::new(vec![
+            ("service.name", service).into(),
+        ]))),
+        schema_url: Arc::from(""),
     }
 }
 
@@ -37,7 +41,7 @@ fn record(timestamp_ns: i64, severity: Severity, body: &str, trace_id: [u8; 16])
             key: "http.status".to_owned(),
             value: AttributeValue::Int(500),
         }],
-        scope: Arc::new(LogScope::default()),
+        scope: Arc::new(InstrumentationScope::default()),
         ..LogRecord::default()
     }
 }
@@ -101,6 +105,87 @@ fn stdout(output: &Output) -> String {
 
 fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+#[test]
+fn span_id_filter_narrows_logs_within_and_across_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("otel-logs.db");
+    let (sender, receiver) = unbounded();
+    let mut storage = Storage::open(
+        receiver,
+        StorageConfig {
+            sqlite_path: db.clone(),
+            insert_batcher: otel_sqlite_core::storage::InsertBatcherConfig::new(
+                1_000,
+                Duration::from_millis(5),
+            ),
+            ..StorageConfig::default()
+        },
+    )
+    .unwrap();
+    let mut first_span = record(1_000, Severity::Error, "a-first-span", [0x11; 16]);
+    first_span.span_id = [1; 8];
+    let mut second_span = record(2_000, Severity::Info, "b-second-span", [0x11; 16]);
+    second_span.span_id = [2; 8];
+    let mut other_trace = record(3_000, Severity::Info, "c-other-trace", [0x22; 16]);
+    other_trace.span_id = [1; 8];
+    sender
+        .send(IngestMessage::Logs(LogChunk {
+            origin: sample("checkout"),
+            records: vec![first_span, second_span, other_trace],
+            commit_seq: 0,
+        }))
+        .unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+    drop(sender);
+    storage.join().unwrap();
+
+    let bodies = |output: &Output| {
+        stdout(output)
+            .lines()
+            .map(|line| {
+                let row: serde_json::Value = serde_json::from_str(line).unwrap();
+                row["body"].as_str().unwrap().to_owned()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let output = run(&[
+        "query",
+        "--db",
+        db.to_str().unwrap(),
+        "--span-id",
+        "0101010101010101",
+        "--format",
+        "ndjson",
+        "--order",
+        "asc",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(bodies(&output), vec!["a-first-span", "c-other-trace"]);
+
+    let output = run(&[
+        "query",
+        "--db",
+        db.to_str().unwrap(),
+        "--trace-id",
+        "11111111111111111111111111111111",
+        "--span-id",
+        "0101010101010101",
+        "--format",
+        "ndjson",
+    ]);
+    assert!(output.status.success(), "stderr: {}", stderr(&output));
+    assert_eq!(bodies(&output), vec!["a-first-span"]);
+
+    let output = run(&["query", "--db", db.to_str().unwrap(), "--span-id", "0101"]);
+    assert!(!output.status.success(), "short span id must be refused");
+    assert!(
+        stderr(&output).contains("--span-id must be exactly 16 hex"),
+        "stderr: {}",
+        stderr(&output)
+    );
 }
 
 #[test]

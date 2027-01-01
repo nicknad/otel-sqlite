@@ -1,4 +1,4 @@
-%% HAND-WRITTEN (not generated). The wire model: how an OTLP logs export nests.
+%% HAND-WRITTEN (not generated). The wire model: how OTLP logs and traces exports nest.
 %% Source of truth: crates/otel-sqlite-ingress/proto/opentelemetry/proto/**.
 %% Field-level fidelity per message is in fidelity-matrix.md; this diagram only
 %% shows containment and repetition, which is what explains the row shapes.
@@ -6,14 +6,27 @@ classDiagram
     class ExportLogsServiceRequest {
         +ResourceLogs[] resource_logs
     }
+    class ExportTraceServiceRequest {
+        +ResourceSpans[] resource_spans
+    }
     class ResourceLogs {
         +Resource resource
         +ScopeLogs[] scope_logs
         +string schema_url
     }
+    class ResourceSpans {
+        +Resource resource
+        +ScopeSpans[] scope_spans
+        +string schema_url
+    }
     class ScopeLogs {
         +InstrumentationScope scope
         +LogRecord[] log_records
+        +string schema_url
+    }
+    class ScopeSpans {
+        +InstrumentationScope scope
+        +Span[] spans
         +string schema_url
     }
     class Resource {
@@ -40,6 +53,42 @@ classDiagram
         +bytes span_id
         +string event_name
     }
+    class Span {
+        +bytes trace_id
+        +bytes span_id
+        +string trace_state
+        +bytes parent_span_id
+        +fixed32 flags
+        +string name
+        +SpanKind kind
+        +fixed64 start_time_unix_nano
+        +fixed64 end_time_unix_nano
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+        +SpanEvent[] events
+        +uint32 dropped_events_count
+        +SpanLink[] links
+        +uint32 dropped_links_count
+        +Status status
+    }
+    class SpanEvent {
+        +fixed64 time_unix_nano
+        +string name
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+    }
+    class SpanLink {
+        +bytes trace_id
+        +bytes span_id
+        +string trace_state
+        +KeyValue[] attributes
+        +uint32 dropped_attributes_count
+        +fixed32 flags
+    }
+    class Status {
+        +string message
+        +StatusCode code
+    }
     class KeyValue {
         +string key
         +AnyValue value
@@ -64,14 +113,25 @@ classDiagram
     }
 
     ExportLogsServiceRequest --> ResourceLogs : resource_logs
+    ExportTraceServiceRequest --> ResourceSpans : resource_spans
     ResourceLogs --> Resource : resource
     ResourceLogs --> ScopeLogs : scope_logs
+    ResourceSpans --> Resource : resource
+    ResourceSpans --> ScopeSpans : scope_spans
     ScopeLogs --> InstrumentationScope : scope
     ScopeLogs --> LogRecord : log_records
+    ScopeSpans --> InstrumentationScope : scope
+    ScopeSpans --> Span : spans
     Resource --> KeyValue : attributes
     InstrumentationScope --> KeyValue : attributes
     LogRecord --> KeyValue : attributes
     LogRecord --> AnyValue : body
+    Span --> KeyValue : attributes
+    Span --> SpanEvent : events
+    Span --> SpanLink : links
+    Span --> Status : status
+    SpanEvent --> KeyValue : attributes
+    SpanLink --> KeyValue : attributes
     KeyValue --> AnyValue : value
     AnyValue --> ArrayValue : array_value
     AnyValue --> KeyValueList : kvlist_value

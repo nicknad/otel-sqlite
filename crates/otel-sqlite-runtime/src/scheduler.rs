@@ -104,7 +104,9 @@ impl Scheduler {
         config.retry_delay = config.retry_delay.max(MIN_RETRY_DELAY);
 
         let mut tasks = Vec::with_capacity(5);
-        if let Some(purge) = config.purge {
+        if let Some(purge) = config.purge
+            && !purge.retention.is_empty()
+        {
             tasks.push(Task::new(
                 MaintenanceOperation::Prune(purge.retention),
                 Some(purge.interval),
@@ -270,10 +272,16 @@ mod tests {
     use std::time::Duration;
 
     use crossbeam_channel::{Receiver, bounded};
-    use otel_sqlite_core::storage::{CheckpointMode, MaintenanceOperation, WriteCommand};
+    use otel_sqlite_core::storage::{
+        CheckpointMode, MaintenanceOperation, PruneWindows, WriteCommand,
+    };
 
     use super::*;
     use crate::config::PurgeSchedule;
+
+    fn uniform(window: Duration) -> PruneWindows {
+        PruneWindows::new(Some(window), Some(window))
+    }
 
     #[test]
     fn heavy_operations_wait_for_backlog_but_cheap_ones_do_not() {
@@ -290,7 +298,7 @@ mod tests {
             HEAVY_MAINTENANCE_BACKLOG_LIMIT + 1
         ));
         assert!(should_defer_heavy(
-            MaintenanceOperation::Prune(Duration::from_secs(3_600)),
+            MaintenanceOperation::Prune(uniform(Duration::from_secs(3_600))),
             HEAVY_MAINTENANCE_BACKLOG_LIMIT + 1
         ));
     }
@@ -310,7 +318,7 @@ mod tests {
     fn config(purge: Option<Duration>) -> MaintenanceConfig {
         MaintenanceConfig {
             purge: purge.map(|interval| PurgeSchedule {
-                retention: Duration::from_secs(3_600),
+                retention: uniform(Duration::from_secs(3_600)),
                 interval,
             }),
             ..MaintenanceConfig::default()
@@ -322,7 +330,7 @@ mod tests {
         let base = Instant::now();
         let mut scheduler = Scheduler::new(config(Some(Duration::from_secs(1))), base);
         let (sink, enqueued) = bounded::<WriteCommand>(16);
-        let prune = MaintenanceOperation::Prune(Duration::from_secs(3_600));
+        let prune = MaintenanceOperation::Prune(uniform(Duration::from_secs(3_600)));
 
         assert!(!scheduler.is_due(prune, base));
         assert!(!scheduler.is_due(prune, base + Duration::from_millis(999)));
@@ -340,6 +348,62 @@ mod tests {
     }
 
     #[test]
+    fn per_signal_retention_windows_ride_on_the_prune_command() {
+        let base = Instant::now();
+        let windows = PruneWindows::new(
+            Some(Duration::from_secs(7 * 86_400)),
+            Some(Duration::from_secs(3_600)),
+        );
+        let config = MaintenanceConfig {
+            purge: Some(PurgeSchedule {
+                retention: windows,
+                interval: Duration::from_secs(1),
+            }),
+            checkpoint_interval: None,
+            optimize_interval: None,
+            vacuum_interval: None,
+            rebuild_fts_interval: None,
+            ..MaintenanceConfig::default()
+        };
+        let mut scheduler = Scheduler::new(config, base);
+        let (sink, enqueued) = bounded::<WriteCommand>(16);
+
+        scheduler.tick(base + Duration::from_secs(1), &sink);
+        assert_eq!(
+            drain(&enqueued),
+            vec![WriteCommand::Maintenance(MaintenanceOperation::Prune(
+                windows
+            ))],
+            "both per-signal windows must reach the writer unchanged"
+        );
+    }
+
+    #[test]
+    fn empty_retention_windows_do_not_schedule_a_prune() {
+        let base = Instant::now();
+        let mut scheduler = Scheduler::new(
+            MaintenanceConfig {
+                purge: Some(PurgeSchedule {
+                    retention: PruneWindows::default(),
+                    interval: Duration::from_secs(1),
+                }),
+                checkpoint_interval: None,
+                optimize_interval: None,
+                vacuum_interval: None,
+                rebuild_fts_interval: None,
+                ..MaintenanceConfig::default()
+            },
+            base,
+        );
+        let (sink, enqueued) = bounded::<WriteCommand>(16);
+
+        scheduler.tick(base + Duration::from_secs(1), &sink);
+        assert_eq!(scheduler.enabled_task_count(), 0);
+        assert_eq!(scheduler.next_deadline(), None);
+        assert_drained(&enqueued);
+    }
+
+    #[test]
     fn first_fire_waits_a_full_interval_after_startup() {
         let base = Instant::now();
         let mut scheduler = Scheduler::new(config(Some(Duration::from_secs(60))), base);
@@ -353,7 +417,7 @@ mod tests {
     fn operations_follow_independent_schedules() {
         let cfg = MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(60),
+                retention: uniform(Duration::from_secs(60)),
                 interval: Duration::from_secs(1),
             }),
             checkpoint_interval: Some(Duration::from_secs(3)),
@@ -475,7 +539,7 @@ mod tests {
     fn next_deadline_is_the_nearest_enabled_schedule() {
         let cfg = MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(60),
+                retention: uniform(Duration::from_secs(60)),
                 interval: Duration::from_secs(10),
             }),
             checkpoint_interval: Some(Duration::from_secs(300)),
@@ -496,7 +560,7 @@ mod tests {
     fn built_commands_carry_configured_parameters() {
         let cfg = MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(90),
+                retention: uniform(Duration::from_secs(90)),
                 interval: Duration::from_secs(1),
             }),
             checkpoint_mode: CheckpointMode::Restart,
@@ -514,7 +578,7 @@ mod tests {
         let commands = drain(&enqueued);
 
         for operation in [
-            MaintenanceOperation::Prune(Duration::from_secs(90)),
+            MaintenanceOperation::Prune(uniform(Duration::from_secs(90))),
             MaintenanceOperation::Checkpoint(CheckpointMode::Restart),
             MaintenanceOperation::Analyze,
             MaintenanceOperation::Vacuum,
@@ -558,7 +622,7 @@ mod tests {
     fn zero_intervals_are_disabled_instead_of_spinning() {
         let cfg = MaintenanceConfig {
             purge: Some(PurgeSchedule {
-                retention: Duration::from_secs(60),
+                retention: uniform(Duration::from_secs(60)),
                 interval: Duration::ZERO,
             }),
             checkpoint_interval: Some(Duration::ZERO),
@@ -584,7 +648,7 @@ mod tests {
         let mut scheduler = Scheduler::new(
             MaintenanceConfig {
                 purge: Some(PurgeSchedule {
-                    retention: Duration::from_secs(60),
+                    retention: uniform(Duration::from_secs(60)),
                     interval: Duration::from_secs(1),
                 }),
                 checkpoint_interval: None,
@@ -612,7 +676,7 @@ mod tests {
         let mut scheduler = Scheduler::new(
             MaintenanceConfig {
                 purge: Some(PurgeSchedule {
-                    retention: Duration::from_secs(60),
+                    retention: uniform(Duration::from_secs(60)),
                     interval: Duration::from_secs(1),
                 }),
                 checkpoint_interval: None,

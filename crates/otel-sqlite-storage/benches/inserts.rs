@@ -22,10 +22,10 @@ use std::time::{Duration, Instant};
 
 use criterion::{BatchSize, Criterion, Throughput, criterion_group, criterion_main};
 use crossbeam_channel::Sender;
-use otel_sqlite_core::model::{AttributeValue, LogRecord, LogScope, Severity};
+use otel_sqlite_core::model::{AttributeValue, InstrumentationScope, LogRecord, Severity};
 use otel_sqlite_core::storage::{
     BatchOrigin, CheckpointMode, IngestMessage, InsertBatcherConfig, LogChunk, LogWriteBatch,
-    MaintenanceOperation, RecordSegment, SyncMode, WriteBatch, WriteCommand,
+    MaintenanceOperation, PruneWindows, RecordSegment, SyncMode, WriteBatch, WriteCommand,
 };
 use otel_sqlite_core::unix_nano_now;
 use otel_sqlite_storage::{Storage, StorageConfig};
@@ -125,8 +125,8 @@ fn wait_maintenance_run(storage: &Storage, previous_runs: u64) {
 /// Shared scope for one record vector: mirrors the production mapping path,
 /// where every record of a `ScopeLogs` group references the same allocation
 /// and reuses its precomputed attributes JSON.
-fn log_scope() -> Arc<LogScope> {
-    Arc::new(LogScope::new(
+fn log_scope() -> Arc<InstrumentationScope> {
+    Arc::new(InstrumentationScope::new(
         "otel-sqlite-bench".to_owned(),
         "0.1.0".to_owned(),
         vec![("scope.kind", "sdk".to_owned()).into()],
@@ -134,7 +134,7 @@ fn log_scope() -> Arc<LogScope> {
     ))
 }
 
-fn log_record(seq: usize, time_unix_nano: i64, scope: &Arc<LogScope>) -> LogRecord {
+fn log_record(seq: usize, time_unix_nano: i64, scope: &Arc<InstrumentationScope>) -> LogRecord {
     let id = (seq & 0xff) as u8;
     LogRecord {
         time_unix_nano,
@@ -309,7 +309,10 @@ fn bench_prune(c: &mut Criterion) {
                 pipeline
                     .producer
                     .send(WriteCommand::Maintenance(MaintenanceOperation::Prune(
-                        Duration::from_secs(3_600),
+                        PruneWindows::new(
+                            Some(Duration::from_secs(3_600)),
+                            Some(Duration::from_secs(3_600)),
+                        ),
                     )))
                     .expect("writer alive");
                 wait_maintenance_run(&pipeline.storage, runs);

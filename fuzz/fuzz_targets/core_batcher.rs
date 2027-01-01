@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use arbitrary::Arbitrary;
 use libfuzzer_sys::fuzz_target;
-use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, LogScope, Severity};
+use otel_sqlite_core::model::{Attribute, AttributeValue, LogRecord, InstrumentationScope, Severity};
 use otel_sqlite_core::storage::{InsertBatcher, InsertBatcherConfig, WriteBatch};
 
 /// Arbitrary stand-in for [`LogRecord`]: keeps an `arbitrary` dependency out
@@ -87,7 +87,7 @@ fn fuzz_attributes(values: Vec<(String, FuzzAttributeValue)>) -> Vec<Attribute> 
         .collect()
 }
 
-fn convert(value: FuzzLogRecord, scope: &Arc<LogScope>) -> LogRecord {
+fn convert(value: FuzzLogRecord, scope: &Arc<InstrumentationScope>) -> LogRecord {
     LogRecord {
         time_unix_nano: value.time_unix_nano,
         observed_time_unix_nano: value.observed_time_unix_nano,
@@ -115,7 +115,7 @@ enum Op {
         max_batch_age_millis: u32,
     },
     /// One scope shared by every record of the push, mirroring the production
-    /// mapping model (one `LogScope` per `ScopeLogs` group): building one per
+    /// mapping model (one `InstrumentationScope` per `ScopeLogs` group): building one per
     /// record would render the canonical JSON per record and inflate the
     /// harness's memory profile far beyond anything production can produce.
     Push {
@@ -159,7 +159,7 @@ fuzz_target!(|ops: Vec<Op>| {
                     continue;
                 }
                 pushed += records.len();
-                let scope = Arc::new(LogScope::new(
+                let scope = Arc::new(InstrumentationScope::new(
                     String::new(),
                     String::new(),
                     fuzz_attributes(scope_attributes),

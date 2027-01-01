@@ -1,18 +1,19 @@
-%% HAND-WRITTEN (not generated). The path a log record takes through the
+%% HAND-WRITTEN (not generated). The path a log record or span takes through the
 %% application, with the module that owns each conversion. The seams are the
-%% interesting part: three codecs turn a proto message into a row.
+%% interesting part: both signals share the pipeline, resource identity and
+%% single SQLite writer.
 flowchart TD
     client["OTLP client / SDK / Collector exporter"]
 
     subgraph ingress_crate["otel-sqlite-ingress"]
-        grpc["grpc.rs + logs.rs<br/>LogsService.Export"]
-        validate["mapping/logs.rs::validate_request<br/>size + depth bounds"]
-        mapping["mapping/logs.rs + common.rs<br/>proto -> LogRecord, Resource, LogScope"]
+        grpc["grpc.rs + logs.rs + traces.rs<br/>LogsService.Export / TraceService.Export"]
+        validate["mapping/logs.rs + mapping/traces.rs::validate_request<br/>size + depth bounds"]
+        mapping["mapping/logs.rs + mapping/traces.rs + common.rs<br/>proto -> LogRecord / SpanRecord, Resource, InstrumentationScope"]
         grpc --> validate --> mapping
     end
 
     subgraph core_crate["otel-sqlite-core"]
-        model["model/log.rs<br/>LogRecord, LogScope<br/>model/resource.rs, attribute.rs, severity.rs"]
+        model["model/log.rs + model/trace.rs<br/>LogRecord, SpanRecord, InstrumentationScope<br/>model/resource.rs, attribute.rs, severity.rs"]
     end
 
     subgraph storage_crate["otel-sqlite-storage"]
@@ -20,23 +21,29 @@ flowchart TD
         batcher["batcher.rs<br/>insert batcher"]
         cmd_q[("bounded command queue<br/>single consumer")]
         writer["writer.rs<br/>the only SQLite connection"]
-        identity["command/identity.rs<br/>Resource -> log_resource upsert"]
-        insert["command/logs.rs<br/>LogRecord -> log_event insert"]
+        identity["command/identity.rs<br/>Resource -> resource upsert"]
+        insert_logs["command/logs.rs<br/>LogRecord -> log_event insert"]
+        insert_spans["command/traces.rs<br/>SpanRecord -> span insert"]
         ingest_q --> batcher --> cmd_q --> writer
         writer --> identity
-        writer --> insert
+        writer --> insert_logs
+        writer --> insert_spans
     end
 
-    runtime["otel-sqlite-runtime<br/>scheduler.rs / worker.rs<br/>retention, checkpoint, ANALYZE, VACUUM"]
+    runtime["otel-sqlite-runtime<br/>scheduler.rs / worker.rs<br/>per-signal retention, checkpoint, ANALYZE, VACUUM"]
 
     client -->|"OTLP/gRPC"| grpc
-    mapping -->|"LogChunk: BatchOrigin + records"| ingest_q
+    mapping -->|"LogChunk / SpanChunk: BatchOrigin + records"| ingest_q
     mapping -.->|"constructs"| model
-    insert -.->|"reads"| model
+    insert_logs -.->|"reads"| model
+    insert_spans -.->|"reads"| model
     runtime -->|"ordinary write commands"| cmd_q
 
-    identity --> resource_tbl[("log_resource")]
-    insert --> event_tbl[("log_event")]
-    insert -.->|"AFTER INSERT trigger"| fts_tbl[("logs_fts (FTS5)")]
-    event_tbl --> view_tbl[("logs view")]
-    resource_tbl --> view_tbl
+    identity --> resource_tbl[("resource")]
+    insert_logs --> event_tbl[("log_event")]
+    insert_spans --> span_tbl[("span")]
+    insert_logs -.->|"AFTER INSERT trigger"| fts_tbl[("logs_fts (FTS5)")]
+    event_tbl --> logs_view[("logs view")]
+    resource_tbl --> logs_view
+    span_tbl --> spans_view[("spans view")]
+    resource_tbl --> spans_view

@@ -41,10 +41,11 @@ done
 # Each target maps to the compose service that carries its resource envelope
 # (both are identical today; the name keeps logs in the logs service).
 case "${TARGET}" in
-    logs_ingress_export) SERVICE="smoke-logs" ;;
-    core_batcher)        SERVICE="smoke-batcher" ;;
+    logs_ingress_export)   SERVICE="smoke-logs" ;;
+    traces_ingress_export) SERVICE="smoke-logs" ;;
+    core_batcher)          SERVICE="smoke-batcher" ;;
     *)
-        echo "error: unknown fuzz target '${TARGET}' (expected logs_ingress_export or core_batcher)" >&2
+        echo "error: unknown fuzz target '${TARGET}' (expected logs_ingress_export, traces_ingress_export or core_batcher)" >&2
         exit 2
         ;;
 esac
