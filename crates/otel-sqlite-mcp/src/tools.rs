@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use chrono::{DateTime, SecondsFormat, Utc};
+use jiff::Timestamp;
 use otel_sqlite_storage::read::{
     LogCursor, LogQueryPage, LogReadQuery, LogRecordView, ReadCancellation, ReadError,
     ReadOnlyStore, ServiceList, SinkStatus, SpanCursor, SpanQueryPage, SpanReadOrder,
@@ -874,23 +874,17 @@ fn parse_hex_id<const N: usize>(raw: &str, field: &str) -> Result<[u8; N], ToolE
 }
 
 fn parse_timestamp_ns(raw: &str, field: &str) -> Result<i64, ToolError> {
-    let parsed = DateTime::parse_from_rfc3339(raw.trim())
+    let parsed: Timestamp = raw
+        .trim()
+        .parse()
         .map_err(|_| ToolError::invalid(field, "timestamp must be an RFC 3339 date-time"))?;
-    let seconds = parsed.timestamp();
-    let nanos = parsed.timestamp_subsec_nanos();
-    seconds
-        .checked_mul(1_000_000_000)
-        .and_then(|value| value.checked_add(i64::from(nanos)))
-        .ok_or_else(|| ToolError::invalid(field, "timestamp is out of range"))
+    i64::try_from(parsed.as_nanosecond())
+        .map_err(|_| ToolError::invalid(field, "timestamp is out of range"))
 }
 
 fn format_timestamp(ns: i64) -> String {
-    let seconds = ns.div_euclid(1_000_000_000);
-    let nanos = u32::try_from(ns.rem_euclid(1_000_000_000)).unwrap_or(0);
-    DateTime::<Utc>::from_timestamp(seconds, nanos).map_or_else(
-        || ns.to_string(),
-        |timestamp| timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true),
-    )
+    Timestamp::from_nanosecond(i128::from(ns))
+        .map_or_else(|_| ns.to_string(), |timestamp| timestamp.to_string())
 }
 
 fn parse_cursor(raw: &str) -> Result<LogCursor, ToolError> {

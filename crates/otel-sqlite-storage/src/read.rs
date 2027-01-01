@@ -193,10 +193,12 @@ impl ReadCancellation {
         Self::default()
     }
 
+    /// Sets the cancelled flag and interrupts the currently bound connection.
+    ///
+    /// The interrupt lock is held across the interrupt so a concurrent clear
+    /// or reuse of the pooled connection cannot race with it.
     pub fn cancel(&self) {
         self.inner.cancelled.store(true, Ordering::SeqCst);
-        // Hold the lock across interrupt so clear()/reuse of the pooled
-        // connection cannot race with this interrupt.
         let guard = self
             .inner
             .interrupt
@@ -353,6 +355,9 @@ impl ReadOnlyStore {
     /// Runs one operation on a checked-out connection with the progress
     /// handler deadline and cancellation installed. The connection is always
     /// returned to the pool (after clearing the handler and interrupt bind).
+    ///
+    /// Clearing the handler cannot fail in normal operation; a failure retires
+    /// the connection rather than leaving a stale deadline.
     fn with_connection<T>(
         &self,
         cancel: &ReadCancellation,
@@ -399,21 +404,23 @@ impl ReadOnlyStore {
             Err(ReadError::DatabaseUnavailable)
         };
 
-        if handler_installed {
-            // Clearing the handler cannot fail in normal operation; a failure
-            // retires the connection rather than leaving a stale deadline.
-            if let Err(error) = pooled.conn.progress_handler(1_000, None::<fn() -> bool>) {
-                log_sqlite_error(&error);
-                let _ = permit.pooled.take();
-                cancel.clear();
-                return Err(ReadError::DatabaseUnavailable);
-            }
+        if handler_installed
+            && let Err(error) = pooled.conn.progress_handler(1_000, None::<fn() -> bool>)
+        {
+            log_sqlite_error(&error);
+            let _ = permit.pooled.take();
+            cancel.clear();
+            return Err(ReadError::DatabaseUnavailable);
         }
         cancel.clear();
         result
     }
 
     /// Read-only overview of storage and search-index state.
+    ///
+    /// Counts are capped so status polling stays bounded on large retained
+    /// databases; MIN/MAX run as separate single-aggregate queries so SQLite
+    /// can use the timestamp indexes for seeks.
     pub fn sink_status(
         &self,
         cancel: &ReadCancellation,
@@ -427,9 +434,6 @@ impl ReadOnlyStore {
             }
             let search = inspect_search_index(conn).map_err(db_unavailable_storage)?;
             let fts_table_present = table_exists(conn, "logs_fts")?;
-            // Counts are capped so status polling stays bounded on large
-            // retained databases; MIN/MAX run as separate single-aggregate
-            // queries so SQLite can use the timestamp indexes for seeks.
             let (log_count, log_count_capped) = bounded_count(conn, "log_event", STATUS_COUNT_CAP)?;
             let (span_count, span_count_capped) = bounded_count(conn, "span", STATUS_COUNT_CAP)?;
             let earliest: Option<i64> = conn
@@ -471,6 +475,9 @@ impl ReadOnlyStore {
 
     /// Lists distinct resource rows represented by logs, with aggregated
     /// counts/timestamps and distinct instrumentation scopes per resource.
+    ///
+    /// Scope metadata is collected per resource, bounded per resource and
+    /// against the same response byte budget.
     pub fn list_services(
         &self,
         limit: usize,
@@ -551,8 +558,6 @@ impl ReadOnlyStore {
                 truncated = true;
             }
 
-            // Scope metadata per resource. Bounded per resource and against
-            // the same byte budget.
             for service in &mut services {
                 let mut scope_statement = conn
                     .prepare_cached(
@@ -795,6 +800,9 @@ impl ReadOnlyStore {
     }
 
     /// Retrieves one full log record by `log_event.id`.
+    ///
+    /// The record length is checked before the query that materializes the
+    /// large text columns, so oversized rows are never fetched into memory.
     pub fn get_log(
         &self,
         id: i64,
@@ -856,8 +864,6 @@ impl ReadOnlyStore {
                     "log record exceeds response size limit".to_owned(),
                 ));
             }
-            // Re-run to fetch the actual values; length was checked first so
-            // the large text columns are only materialized within the budget.
             let record = statement
                 .query_row(params![id], read_log_record)
                 .optional()
@@ -1204,6 +1210,11 @@ impl ReadOnlyStore {
     /// Executes one read-only SQL query under an authorizer that denies every
     /// non-read operation (including DDL, DML, PRAGMA, ATTACH, transactions
     /// and extension loading), with rows and response bytes bounded.
+    ///
+    /// Each SQLite value is bounded by a share of the whole response budget.
+    /// SQLite limits apply per value, so this keeps the sum of all columns of
+    /// one row proportional to `max_bytes` before Rust copies anything; the
+    /// result loop also checks the remaining budget before cloning each cell.
     pub fn query_sql(
         &self,
         sql: &str,
@@ -1324,10 +1335,6 @@ fn execute_query_sql(
             "result columns exceed response size limit".to_owned(),
         ));
     }
-    // Bound each SQLite value by a share of the whole response budget. SQLite
-    // limits apply per value, so this keeps the sum of all columns of one row
-    // proportional to max_bytes before Rust copies anything; the loop below
-    // also checks the remaining budget before cloning each cell.
     let per_cell_limit = max_bytes / columns.len().max(1);
     let per_cell_limit = i32::try_from(per_cell_limit.max(128)).unwrap_or(i32::MAX);
     let previous_length = match conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, per_cell_limit) {
@@ -2060,27 +2067,29 @@ mod tests {
         assert_eq!(text.logs.len(), 2);
         assert!(text.search.is_some());
 
-        // Malformed identifiers and limits are rejected before touching SQL.
-        assert!(matches!(
-            store.query_logs(
-                &LogReadQuery {
-                    service_name: None,
-                    severity_text: None,
-                    severity_number: Some(25),
-                    trace_id: None,
-                    span_id: None,
-                    start_ns: None,
-                    end_ns: None,
-                    text_query: None,
-                    limit: 10,
-                    cursor: None,
-                    max_bytes: 100_000,
-                },
-                &cancel,
-                deadline,
+        assert!(
+            matches!(
+                store.query_logs(
+                    &LogReadQuery {
+                        service_name: None,
+                        severity_text: None,
+                        severity_number: Some(25),
+                        trace_id: None,
+                        span_id: None,
+                        start_ns: None,
+                        end_ns: None,
+                        text_query: None,
+                        limit: 10,
+                        cursor: None,
+                        max_bytes: 100_000,
+                    },
+                    &cancel,
+                    deadline,
+                ),
+                Err(ReadError::Invalid(_))
             ),
-            Err(ReadError::Invalid(_))
-        ));
+            "malformed identifiers and limits must be rejected before touching SQL"
+        );
     }
 
     #[test]
@@ -2182,11 +2191,11 @@ mod tests {
             .unwrap_err();
         assert!(matches!(error, ReadError::ResourceLimit(_)));
         handle.join().unwrap();
-        // The connection is returned and usable after the holder finishes.
         assert!(
             store
                 .sink_status(&cancel, Instant::now() + Duration::from_secs(1))
-                .is_ok()
+                .is_ok(),
+            "the connection must be returned and usable after the holder finishes"
         );
     }
 
@@ -2381,8 +2390,6 @@ mod tests {
         assert_eq!(limited.rows.len(), 2);
         assert!(limited.truncated);
 
-        // A single cell over the per-value budget is rejected by SQLite's
-        // bounded length limit instead of being materialized.
         let wide = store
             .query_sql(
                 "SELECT printf('%1000000c', 97)",
@@ -2393,7 +2400,10 @@ mod tests {
                 deadline,
             )
             .unwrap_err();
-        assert!(matches!(wide, ReadError::ResourceLimit(_)), "{wide:?}");
+        assert!(
+            matches!(wide, ReadError::ResourceLimit(_)),
+            "a single cell over the per-value budget must be rejected by SQLite's bounded length limit instead of being materialized: {wide:?}"
+        );
 
         for sql in [
             "DELETE FROM log_event",
@@ -2421,18 +2431,20 @@ mod tests {
                 "sql `{sql}` unexpectedly returned {error:?}"
             );
         }
-        // Writes still fail after query_sql borrowed the connection.
-        assert!(matches!(
-            store.query_sql(
-                "DELETE FROM log_event",
-                10,
-                100_000,
-                4096,
-                &cancel,
-                deadline,
+        assert!(
+            matches!(
+                store.query_sql(
+                    "DELETE FROM log_event",
+                    10,
+                    100_000,
+                    4096,
+                    &cancel,
+                    deadline,
+                ),
+                Err(ReadError::Invalid(_))
             ),
-            Err(ReadError::Invalid(_))
-        ));
+            "writes must still fail after query_sql borrowed the connection"
+        );
     }
 
     #[test]

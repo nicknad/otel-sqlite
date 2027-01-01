@@ -54,7 +54,7 @@ axum = "0.8"
 axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 base64 = "0.22"
-chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
 tokio-util = "0.7"
 otel-sqlite = { path = "crates/otel-sqlite", version = "0.6.0" }
 otel-sqlite-core = { path = "crates/otel-sqlite-core", version = "0.6.0" }
