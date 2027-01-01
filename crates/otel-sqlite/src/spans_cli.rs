@@ -19,7 +19,7 @@ use otel_sqlite_storage::query::{
 
 use crate::query_cli::{
     Format, format_rfc3339, format_table_time, one_line, parse_attribute, parse_filter_time,
-    parse_format, parse_order, parse_trace_id, set_once, truncate, value,
+    parse_format, parse_order, parse_span_id, parse_trace_id, set_once, truncate, value,
 };
 
 #[derive(Debug)]
@@ -279,17 +279,6 @@ pub fn parse_trace_args(args: &[String]) -> Result<TraceArgs> {
         no_header,
         help,
     })
-}
-
-fn parse_span_id(raw: &str) -> Result<[u8; 8]> {
-    let trimmed = raw.trim();
-    let bytes = hex::decode(trimmed)
-        .with_context(|| format!("--span-id must be 16 hex characters, got {trimmed}"))?;
-    let bytes: [u8; 8] = bytes
-        .as_slice()
-        .try_into()
-        .map_err(|_| anyhow::anyhow!("--span-id must be exactly 16 hex characters (8 bytes)"))?;
-    Ok(bytes)
 }
 
 fn parse_status(raw: &str) -> Result<u8> {

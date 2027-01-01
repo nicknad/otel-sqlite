@@ -63,7 +63,8 @@ otel-sqlite trace <32-hex-trace-id> --format ndjson
 `--limit`, `--offset`, `--order`, and table/json/ndjson output. `trace` lists
 one trace's spans chronologically with parent/span ids, service, status,
 duration and name. `query` supports the same output formats plus log filters
-and body full-text `--match`; full-text search is not supported for spans.
+(including `--trace-id` and `--span-id` to pinpoint one span's logs) and body
+full-text `--match`; full-text search is not supported for spans.
 
 ## Project scope
 

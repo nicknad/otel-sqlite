@@ -458,6 +458,66 @@ fn after_id_resumes_without_skipping_equal_timestamps() {
 }
 
 #[test]
+fn log_span_id_filter_narrows_within_and_across_traces() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("otel-logs.db");
+    let (sender, receiver) = unbounded();
+    let mut storage = Storage::open(
+        receiver,
+        StorageConfig {
+            sqlite_path: db.clone(),
+            insert_batcher: otel_sqlite_core::storage::InsertBatcherConfig::new(
+                1_000,
+                Duration::from_millis(5),
+            ),
+            ..StorageConfig::default()
+        },
+    )
+    .unwrap();
+    let mut first_span = record(1_000, Severity::Info, "a-first-span", [0xAB; 16], vec![]);
+    first_span.span_id = [1; 8];
+    let mut second_span = record(2_000, Severity::Info, "b-second-span", [0xAB; 16], vec![]);
+    second_span.span_id = [2; 8];
+    let mut other_trace = record(3_000, Severity::Info, "c-other-trace", [0xCD; 16], vec![]);
+    other_trace.span_id = [1; 8];
+    let unattached = record(4_000, Severity::Info, "d-unattached", [0xAB; 16], vec![]);
+    sender
+        .send(IngestMessage::Logs(LogChunk {
+            origin: origin("checkout", "node-a"),
+            records: vec![first_span, second_span, other_trace, unattached],
+            commit_seq: 0,
+        }))
+        .unwrap();
+    sender.send(IngestMessage::Flush).unwrap();
+    drop(sender);
+    storage.join().unwrap();
+
+    let reader = LogReader::open(&db).unwrap();
+    let bodies = |rows: &[otel_sqlite_storage::query::LogRow]| {
+        rows.iter()
+            .filter_map(|row| row.body.clone())
+            .collect::<Vec<_>>()
+    };
+    let span_only = reader
+        .run(
+            &LogQuery::new()
+                .order(SortOrder::OldestFirst)
+                .span_id([1; 8]),
+        )
+        .unwrap();
+    assert_eq!(bodies(&span_only), vec!["a-first-span", "c-other-trace"]);
+    assert_eq!(span_only[0].span_id.as_deref(), Some("0101010101010101"));
+
+    let pinpointed = reader
+        .run(&LogQuery::new().trace_id([0xAB; 16]).span_id([1; 8]))
+        .unwrap();
+    assert_eq!(bodies(&pinpointed), vec!["a-first-span"]);
+
+    let absent = reader.run(&LogQuery::new().span_id([9; 8])).unwrap();
+    assert_eq!(absent, [] as [otel_sqlite_storage::query::LogRow; 0]);
+}
+
+#[test]
 fn invalid_queries_and_missing_databases_fail_loudly() {
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("absent.db");

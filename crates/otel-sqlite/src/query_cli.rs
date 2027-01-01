@@ -47,6 +47,7 @@ pub struct QueryArgs {
     pub services: Vec<String>,
     pub severity_min: Option<u8>,
     pub trace_id: Option<[u8; 16]>,
+    pub span_id: Option<[u8; 8]>,
     pub attributes: Vec<AttributeFilter>,
     pub text: Option<String>,
     pub limit: usize,
@@ -72,6 +73,8 @@ Filters (all optional; filters combine with AND):
   --service NAME         service name; repeat to widen the set
   --severity-min LEVEL   trace | debug | info | warn | error | fatal, or 0..=24
   --trace-id HEX         32 hex characters (16-byte trace id)
+  --span-id HEX          16 hex characters (8-byte span id); combine with
+                         --trace-id to pinpoint one span
   --attr KEY=VALUE       attribute equality; --attr KEY matches any value; repeatable
   --match TEXT           full-text search over the body (requires the search index)
 
@@ -88,7 +91,8 @@ Examples:
   otel-sqlite query --db otel-logs.db --since 15m
   otel-sqlite query --service checkout --severity-min error --limit 20
   otel-sqlite query --match \"connection refused\" --format ndjson --follow
-  otel-sqlite query --attr http.status=500 --order asc --offset 100"
+  otel-sqlite query --attr http.status=500 --order asc --offset 100
+  otel-sqlite query --trace-id 11111111111111111111111111111111 --span-id 0101010101010101"
     );
 }
 
@@ -101,6 +105,7 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
     let mut services: Vec<String> = Vec::new();
     let mut severity_min: Option<u8> = None;
     let mut trace_id: Option<[u8; 16]> = None;
+    let mut span_id: Option<[u8; 8]> = None;
     let mut attributes: Vec<AttributeFilter> = Vec::new();
     let mut text: Option<String> = None;
     let mut limit: Option<usize> = None;
@@ -146,6 +151,10 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
                 let raw = value(flag, &mut iter)?;
                 set_once(&mut trace_id, parse_trace_id(&raw)?, "--trace-id")?;
             }
+            "--span-id" => {
+                let raw = value(flag, &mut iter)?;
+                set_once(&mut span_id, parse_span_id(&raw)?, "--span-id")?;
+            }
             "--attr" => attributes.push(parse_attribute(&value(flag, &mut iter)?)?),
             "--match" => {
                 let raw = value(flag, &mut iter)?;
@@ -181,8 +190,8 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
             }
             other => bail!(
                 "unknown query flag {other} (expected --db, --since, --until, --service, \
-                 --severity-min, --trace-id, --attr, --match, --limit, --offset, --order, \
-                 --format, --follow, --no-header, --help)"
+                 --severity-min, --trace-id, --span-id, --attr, --match, --limit, --offset, \
+                 --order, --format, --follow, --no-header, --help)"
             ),
         }
     }
@@ -203,6 +212,7 @@ pub fn parse_args(args: &[String]) -> Result<QueryArgs> {
         services,
         severity_min,
         trace_id,
+        span_id,
         attributes,
         text,
         limit: limit.unwrap_or(DEFAULT_LIMIT),
@@ -291,6 +301,9 @@ fn build_query(args: &QueryArgs) -> LogQuery {
     }
     if let Some(trace_id) = args.trace_id {
         query = query.trace_id(trace_id);
+    }
+    if let Some(span_id) = args.span_id {
+        query = query.span_id(span_id);
     }
     for service in &args.services {
         query = query.service(service.clone());
@@ -514,6 +527,17 @@ fn parse_severity(raw: &str) -> Result<u8> {
         _ => bail!("unknown severity {trimmed} (trace, debug, info, warn, error, fatal or 0..=24)"),
     };
     Ok(severity as u8)
+}
+
+pub(crate) fn parse_span_id(raw: &str) -> Result<[u8; 8]> {
+    let trimmed = raw.trim();
+    let bytes = hex::decode(trimmed)
+        .with_context(|| format!("--span-id must be 16 hex characters, got {trimmed}"))?;
+    let bytes: [u8; 8] = bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow::anyhow!("--span-id must be exactly 16 hex characters (8 bytes)"))?;
+    Ok(bytes)
 }
 
 pub(crate) fn parse_trace_id(raw: &str) -> Result<[u8; 16]> {

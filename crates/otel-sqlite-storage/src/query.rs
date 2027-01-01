@@ -77,6 +77,7 @@ pub struct LogQuery {
     since_ns: Option<i64>,
     until_ns: Option<i64>,
     trace_id: Option<[u8; 16]>,
+    span_id: Option<[u8; 8]>,
     attributes: Vec<AttributeFilter>,
     text: Option<String>,
     limit: Option<usize>,
@@ -123,6 +124,15 @@ impl LogQuery {
     #[must_use]
     pub fn trace_id(mut self, trace_id: [u8; 16]) -> Self {
         self.trace_id = Some(trace_id);
+        self
+    }
+
+    /// Restrict to the records linked to one 8-byte span id. A span id is
+    /// unique only within its trace, so combine it with [`Self::trace_id`]
+    /// to pinpoint one span; on its own it scans without an index.
+    #[must_use]
+    pub fn span_id(mut self, span_id: [u8; 8]) -> Self {
+        self.span_id = Some(span_id);
         self
     }
 
@@ -652,6 +662,10 @@ fn compile(query: &LogQuery) -> Result<Compiled, ReadError> {
     if let Some(trace_id) = &query.trace_id {
         where_parts.push("le.trace_id = ?".to_owned());
         values.push(Value::Blob(trace_id.to_vec()));
+    }
+    if let Some(span_id) = &query.span_id {
+        where_parts.push("le.span_id = ?".to_owned());
+        values.push(Value::Blob(span_id.to_vec()));
     }
     push_attribute_filters("le", &query.attributes, &mut where_parts, &mut values)?;
     if let Some(text) = &query.text {
