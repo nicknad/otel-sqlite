@@ -1029,3 +1029,135 @@ fn from_file_missing_reports_the_path() {
     let error = result.expect_err("missing file must fail");
     assert!(error.to_string().contains("definitely-missing-cfg.toml"));
 }
+
+#[test]
+fn mcp_defaults_are_disabled_and_loopback() {
+    let config = Config::default();
+    assert!(!config.mcp.enabled);
+    assert_eq!(config.mcp.listen_address, "127.0.0.1:8080");
+    assert_eq!(config.mcp.default_limit, 100);
+    assert_eq!(config.mcp.max_limit, 1000);
+    assert_eq!(config.mcp.statement_timeout, Duration::from_secs(2));
+    assert_eq!(config.mcp.max_sql_bytes, 4096);
+    assert!(config.mcp.tls.is_none());
+    assert!(config.mcp.auth.is_none());
+    config.validate().expect("mcp defaults valid");
+}
+
+#[test]
+fn mcp_section_parses_auth_tls_and_dumps_without_secrets() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = dir.path().join("tokens.txt");
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    std::fs::write(&token, "super-secret-token\n").expect("token");
+    std::fs::write(&cert, "cert").expect("cert");
+    std::fs::write(&key, "key").expect("key");
+    let mut config = Config::default();
+    let toml_path = |path: &Path| path.display().to_string().replace('\\', "/");
+    file_config(&format!(
+        r#"
+        [mcp]
+        enabled = true
+        listen_address = "127.0.0.1:9090"
+        default_limit = 25
+        max_limit = 50
+        statement_timeout = "750ms"
+        max_connections = 2
+        request_timeout = "3s"
+        max_response_bytes = 65536
+        max_text_query_bytes = 512
+        max_sql_bytes = 2048
+
+        [mcp.auth]
+        mode = "token"
+        token_file = "{}"
+
+        [mcp.tls]
+        cert = "{}"
+        key = "{}"
+        "#,
+        toml_path(&token),
+        toml_path(&cert),
+        toml_path(&key)
+    ))
+    .apply_to(&mut config)
+    .expect("mcp section applies");
+    config.validate().expect("valid mcp config");
+    assert!(config.mcp.enabled);
+    assert_eq!(config.mcp.listen_address, "127.0.0.1:9090");
+    assert_eq!(config.mcp.default_limit, 25);
+    assert_eq!(config.mcp.max_limit, 50);
+    assert_eq!(config.mcp.statement_timeout, Duration::from_millis(750));
+    assert_eq!(config.mcp.max_connections, 2);
+    assert_eq!(config.mcp.request_timeout, Duration::from_secs(3));
+    assert_eq!(config.mcp.max_response_bytes, 65536);
+    assert_eq!(config.mcp.max_text_query_bytes, 512);
+    assert_eq!(config.mcp.max_sql_bytes, 2048);
+    assert!(config.mcp.auth.is_some());
+    assert!(config.mcp.tls.is_some());
+    let dump = config.dump_json().expect("dump");
+    assert!(dump.contains("\"mcp\""), "{dump}");
+    assert!(dump.contains("\"auth_configured\": true"), "{dump}");
+    assert!(dump.contains("\"tls_configured\": true"), "{dump}");
+    assert!(!dump.contains("super-secret-token"), "{dump}");
+    assert!(!dump.contains(&toml_path(&token)), "{dump}");
+}
+
+#[test]
+fn mcp_invalid_limits_timeouts_and_remote_bind_are_rejected() {
+    let mut config = Config::default();
+    file_config(
+        r"
+        [mcp]
+        enabled = true
+        default_limit = 101
+        max_limit = 100
+        ",
+    )
+    .apply_to(&mut config)
+    .expect("applies");
+    assert!(config.validate().is_err(), "default_limit > max_limit");
+
+    let mut config = Config::default();
+    file_config(
+        r#"
+        [mcp]
+        enabled = true
+        statement_timeout = "0s"
+        "#,
+    )
+    .apply_to(&mut config)
+    .expect("applies");
+    assert!(config.validate().is_err(), "zero statement_timeout");
+
+    let mut config = Config::default();
+    file_config(
+        r#"
+        [mcp]
+        enabled = true
+        listen_address = "0.0.0.0:8080"
+        "#,
+    )
+    .apply_to(&mut config)
+    .expect("applies");
+    assert!(
+        config.validate().is_err(),
+        "remote cleartext MCP must fail closed"
+    );
+
+    let mut config = Config::default();
+    file_config(
+        r#"
+        [mcp]
+        enabled = true
+        listen_address = "0.0.0.0:8080"
+        allow_insecure_remote = true
+        "#,
+    )
+    .apply_to(&mut config)
+    .expect("applies");
+    config
+        .validate()
+        .expect("explicit remote cleartext opt-in is accepted");
+}

@@ -2,8 +2,9 @@
 resolver = "3"
 members = [
     "crates/otel-sqlite", "crates/otel-sqlite-core",
-    "crates/otel-sqlite-ingress", "crates/otel-sqlite-runtime",
-    "crates/otel-sqlite-storage", "crates/test-support", "tests/otel-sqlite-e2e"]
+    "crates/otel-sqlite-ingress", "crates/otel-sqlite-mcp",
+    "crates/otel-sqlite-runtime", "crates/otel-sqlite-storage",
+    "crates/test-support", "tests/otel-sqlite-e2e"]
 
 [workspace.package]
 version = "0.6.0"
@@ -29,7 +30,7 @@ tokio-stream = "0.1"
 thiserror = "2"
 metrics = "0.25"
 metrics-exporter-prometheus = { version = "0.19", default-features = false, features = ["http-listener"] }
-rusqlite = { version = "0.44.0", features = ["bundled", "backup"] }
+rusqlite = { version = "0.44.0", features = ["bundled", "backup", "hooks", "limits"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -45,9 +46,20 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # (permanent error) and the exporter drops the batch.
 tonic-health = "0.14.8"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+rmcp = { version = "3.17.1", default-features = false, features = [
+    "server",
+    "transport-streamable-http-server",
+] }
+axum = "0.8"
+axum-server = { version = "0.9", features = ["tls-rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+tokio-util = "0.7"
 otel-sqlite = { path = "crates/otel-sqlite", version = "0.6.0" }
 otel-sqlite-core = { path = "crates/otel-sqlite-core", version = "0.6.0" }
 otel-sqlite-ingress = { path = "crates/otel-sqlite-ingress", version = "0.6.0" }
+otel-sqlite-mcp = { path = "crates/otel-sqlite-mcp", version = "0.6.0" }
 otel-sqlite-runtime = { path = "crates/otel-sqlite-runtime", version = "0.6.0" }
 otel-sqlite-storage = { path = "crates/otel-sqlite-storage", version = "0.6.0" }
 otel-sqlite-test-support = { path = "crates/test-support", version = "0.6.0" }

@@ -18,6 +18,7 @@ tonic-health = { workspace = true }
 toml = { workspace = true }
 otel-sqlite-core = { workspace = true }
 otel-sqlite-ingress = { workspace = true }
+otel-sqlite-mcp = { workspace = true }
 otel-sqlite-runtime = { workspace = true }
 otel-sqlite-storage = { workspace = true }
 tokio = { workspace = true }
@@ -29,6 +30,7 @@ crossbeam-channel = { workspace = true }
 tempfile = { workspace = true }
 rusqlite = { workspace = true }
 otel-sqlite-e2e = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"

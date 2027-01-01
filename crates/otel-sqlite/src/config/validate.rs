@@ -27,6 +27,7 @@ pub(crate) fn validate_config(config: &Config) -> Result<()> {
         .storage
         .validate()
         .context("invalid storage configuration")?;
+    config.mcp.validate().context("invalid mcp configuration")?;
     validate_listen(config)?;
     validate_queues_and_durations(config)?;
     validate_maintenance(config)?;
@@ -233,6 +234,31 @@ fn validate_security(config: &Config) -> Result<()> {
     }
     if let Some(auth) = &config.ingress.auth {
         readable_file("auth.token_file", &auth.token_file)?;
+    }
+    if config.mcp.enabled {
+        if let Some(tls) = &config.mcp.tls {
+            readable_file("mcp.tls.cert", &tls.cert)?;
+            readable_file("mcp.tls.key", &tls.key)?;
+            if let Some(ca) = &tls.client_ca {
+                readable_file("mcp.tls.client_ca", ca)?;
+            }
+        }
+        if let Some(auth) = &config.mcp.auth {
+            readable_file("mcp.auth.token_file", &auth.token_file)?;
+        }
+        if !is_loopback_listen(&config.mcp.listen_address) {
+            if config.mcp.tls.is_none() && config.mcp.allow_insecure_remote {
+                tracing::warn!(
+                    listen_address = config.mcp.listen_address.as_str(),
+                    "MCP binds a non-loopback address without TLS; metadata queries and bearer tokens travel in cleartext",
+                );
+            } else if config.mcp.tls.is_some() {
+                tracing::info!(
+                    listen_address = config.mcp.listen_address.as_str(),
+                    "MCP TLS listener configured"
+                );
+            }
+        }
     }
     Ok(())
 }

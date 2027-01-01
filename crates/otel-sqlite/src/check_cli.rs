@@ -158,6 +158,63 @@ impl MaterialCheck {
     }
 }
 
+#[derive(Debug, Serialize)]
+struct McpCheck {
+    enabled: bool,
+    valid: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+impl McpCheck {
+    fn disabled() -> Self {
+        Self {
+            enabled: false,
+            valid: None,
+            error: None,
+        }
+    }
+    fn valid() -> Self {
+        Self {
+            enabled: true,
+            valid: Some(true),
+            error: None,
+        }
+    }
+    fn invalid(error: String) -> Self {
+        Self {
+            enabled: true,
+            valid: Some(false),
+            error: Some(error),
+        }
+    }
+}
+
+/// Validates optional MCP TLS/auth material without binding a listener.
+fn check_mcp(config: &Config, errors: &mut Vec<String>) -> McpCheck {
+    if !config.mcp.enabled {
+        return McpCheck::disabled();
+    }
+    let mut error = None;
+    if let Some(tls) = &config.mcp.tls
+        && let Err(issue) = otel_sqlite_mcp::validate_tls_material(tls)
+    {
+        error = Some(format!("MCP TLS material is invalid: {issue}"));
+    }
+    if error.is_none()
+        && let Some(auth) = &config.mcp.auth
+        && let Err(issue) = TokenFileVault::open(&auth.token_file)
+    {
+        error = Some(format!("MCP bearer-token file is invalid: {issue}"));
+    }
+    if let Some(error) = error {
+        errors.push(error.clone());
+        McpCheck::invalid(error)
+    } else {
+        McpCheck::valid()
+    }
+}
+
 /// Read-only schema state of the configured database.
 #[derive(Debug, Serialize)]
 struct DatabaseCheck {
@@ -201,6 +258,7 @@ struct CheckReport {
     effective_config: Option<serde_json::Value>,
     tls: MaterialCheck,
     auth: MaterialCheck,
+    mcp: McpCheck,
     #[serde(skip_serializing_if = "Option::is_none")]
     database: Option<DatabaseCheck>,
     warnings: Vec<String>,
@@ -216,6 +274,7 @@ impl CheckReport {
             effective_config: None,
             tls: MaterialCheck::not_configured(),
             auth: MaterialCheck::not_configured(),
+            mcp: McpCheck::disabled(),
             database: None,
             warnings: Vec::new(),
             errors: vec![error],
@@ -251,6 +310,8 @@ fn evaluate(config: &Config, source: &'static str, path: Option<PathBuf>) -> Che
         &mut errors,
     );
 
+    let mcp = check_mcp(config, &mut errors);
+
     let database = check_database(
         &config.storage.sqlite_path,
         config.storage.fts_mode,
@@ -265,6 +326,7 @@ fn evaluate(config: &Config, source: &'static str, path: Option<PathBuf>) -> Che
         effective_config,
         tls,
         auth,
+        mcp,
         database: Some(database),
         warnings,
         errors,
@@ -469,6 +531,18 @@ fn print_human(report: &CheckReport) {
     println!(
         "  auth:        {}",
         material_line("bearer token", &report.auth)
+    );
+    println!(
+        "  mcp:         {}",
+        if report.mcp.enabled {
+            report
+                .mcp
+                .error
+                .as_deref()
+                .map_or_else(|| "enabled (valid)".to_owned(), str::to_owned)
+        } else {
+            "disabled".to_owned()
+        }
     );
     if let Some(database) = &report.database {
         println!(
@@ -731,6 +805,26 @@ mod tests {
 
         assert!(!report.ok);
         assert_eq!(report.auth.valid, Some(false));
+    }
+
+    #[test]
+    fn mcp_token_file_is_validated_when_enabled() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let token_file = dir.path().join("mcp-tokens.txt");
+        fs::write(&token_file, b"").expect("empty token file");
+        let mut config = config_for(dir.path().join("missing.db"));
+        config.mcp.enabled = true;
+        config.mcp.auth = Some(AuthConfig { token_file });
+        let report = evaluate(&config, "defaults", None);
+
+        assert!(!report.ok);
+        assert_eq!(report.mcp.valid, Some(false));
+        assert!(
+            report
+                .errors
+                .iter()
+                .any(|error| error.contains("MCP bearer-token file"))
+        );
     }
 
     #[test]

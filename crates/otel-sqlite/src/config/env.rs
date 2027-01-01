@@ -172,6 +172,26 @@ const MAPPINGS: &[Mapping] = &[
         "watchdog.halt_on_unhealthy",
         Bool
     ),
+    mapping!("MCP_ENABLED", "mcp.enabled", Bool),
+    mapping!("MCP_LISTEN_ADDRESS", "mcp.listen_address", Str),
+    mapping!(
+        "MCP_ALLOW_INSECURE_REMOTE",
+        "mcp.allow_insecure_remote",
+        Bool
+    ),
+    mapping!("MCP_DEFAULT_LIMIT", "mcp.default_limit", Int),
+    mapping!("MCP_MAX_LIMIT", "mcp.max_limit", Int),
+    mapping!("MCP_STATEMENT_TIMEOUT", "mcp.statement_timeout", Any),
+    mapping!("MCP_MAX_CONNECTIONS", "mcp.max_connections", Int),
+    mapping!("MCP_REQUEST_TIMEOUT", "mcp.request_timeout", Any),
+    mapping!("MCP_MAX_RESPONSE_BYTES", "mcp.max_response_bytes", Int),
+    mapping!("MCP_MAX_TEXT_QUERY_BYTES", "mcp.max_text_query_bytes", Int),
+    mapping!("MCP_MAX_SQL_BYTES", "mcp.max_sql_bytes", Int),
+    mapping!("MCP_AUTH_MODE", "mcp.auth.mode", Str),
+    mapping!("MCP_AUTH_TOKEN_FILE", "mcp.auth.token_file", Str),
+    mapping!("MCP_TLS_CERT", "mcp.tls.cert", Str),
+    mapping!("MCP_TLS_KEY", "mcp.tls.key", Str),
+    mapping!("MCP_TLS_CLIENT_CA", "mcp.tls.client_ca", Str),
 ];
 
 /// Reserved exact variable suffixes: `OTEL_SQLITE_`-prefixed variables that
@@ -482,6 +502,50 @@ mod tests {
             config.validate().is_err(),
             "non-loopback bind without [tls] or allow_insecure_remote must still fail"
         );
+    }
+
+    #[test]
+    fn mcp_environment_overlays_apply_and_override_file_values() {
+        let mut config = Config::default();
+        config.mcp.enabled = true;
+        config.mcp.listen_address = "127.0.0.1:8080".to_owned();
+        apply_pairs(
+            &mut config,
+            vars(&[
+                ("OTEL_SQLITE_MCP_LISTEN_ADDRESS", "127.0.0.1:18080"),
+                ("OTEL_SQLITE_MCP_DEFAULT_LIMIT", "20"),
+                ("OTEL_SQLITE_MCP_MAX_LIMIT", "200"),
+                ("OTEL_SQLITE_MCP_STATEMENT_TIMEOUT", "1500ms"),
+                ("OTEL_SQLITE_MCP_REQUEST_TIMEOUT", "4s"),
+                ("OTEL_SQLITE_MCP_MAX_CONNECTIONS", "3"),
+                ("OTEL_SQLITE_MCP_MAX_RESPONSE_BYTES", "32768"),
+                ("OTEL_SQLITE_MCP_MAX_TEXT_QUERY_BYTES", "256"),
+                ("OTEL_SQLITE_MCP_MAX_SQL_BYTES", "1024"),
+                ("OTEL_SQLITE_MCP_ENABLED", "false"),
+                ("OTEL_SQLITE_MCP_AUTH_MODE", "token"),
+                ("OTEL_SQLITE_MCP_AUTH_TOKEN_FILE", "/tmp/tokens"),
+                ("OTEL_SQLITE_MCP_TLS_CERT", "/tmp/cert.pem"),
+                ("OTEL_SQLITE_MCP_TLS_KEY", "/tmp/key.pem"),
+            ]),
+        )
+        .expect("valid mcp overlays");
+        assert!(!config.mcp.enabled);
+        assert_eq!(config.mcp.listen_address, "127.0.0.1:18080");
+        assert_eq!(config.mcp.default_limit, 20);
+        assert_eq!(config.mcp.max_limit, 200);
+        assert_eq!(config.mcp.statement_timeout, Duration::from_millis(1500));
+        assert_eq!(config.mcp.request_timeout, Duration::from_secs(4));
+        assert_eq!(config.mcp.max_connections, 3);
+        assert_eq!(config.mcp.max_response_bytes, 32768);
+        assert_eq!(config.mcp.max_text_query_bytes, 256);
+        assert_eq!(config.mcp.max_sql_bytes, 1024);
+        assert_eq!(
+            config.mcp.auth.as_ref().map(|auth| auth.token_file.clone()),
+            Some(std::path::PathBuf::from("/tmp/tokens"))
+        );
+        let tls = config.mcp.tls.expect("[mcp.tls] configured");
+        assert_eq!(tls.cert, std::path::PathBuf::from("/tmp/cert.pem"));
+        assert_eq!(tls.key, std::path::PathBuf::from("/tmp/key.pem"));
     }
 
     #[test]
