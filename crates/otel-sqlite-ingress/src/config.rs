@@ -33,8 +33,8 @@ pub const DEFAULT_LISTEN_ADDRESS: &str = "127.0.0.1:4317";
 pub const DEFAULT_MAX_RECV_MSG_SIZE: usize = 16 * 1024 * 1024;
 /// Default cap on concurrent OTLP exports. Applied twice: as the HTTP/2
 /// `max_concurrent_streams` per connection, and as a process-wide semaphore
-/// guarding the logs service (see `LogsIngress::new`), so total in-flight exports
-/// never exceed this even across many connections.
+/// shared by both services (see `IngressCore`), so total in-flight exports
+/// across logs and traces never exceed this even across many connections.
 /// Worst-case in-flight request bytes are roughly
 /// `max_concurrent_streams * max_recv_msg_size` (64 * 16 MiB = 1 GiB at the
 /// defaults, before JSON/FTS/fingerprint expansion), so raise it only
@@ -82,9 +82,7 @@ pub const DEFAULT_MAX_ATTRIBUTE_VALUE_BYTES: usize = 64 * 1024;
 /// Structured bodies (`ArrayValue`/`KvlistValue`) are bounded by the attribute
 /// byte bounds plus `MAX_NESTING_DEPTH` instead.
 pub const DEFAULT_MAX_BODY_BYTES: usize = 1024 * 1024;
-/// Default cap on span events per span.
 pub const DEFAULT_MAX_SPAN_EVENTS_PER_SPAN: usize = 128;
-/// Default cap on span links per span.
 pub const DEFAULT_MAX_SPAN_LINKS_PER_SPAN: usize = 128;
 
 /// Aggregate scope-metadata expansion budget per request: the estimated model
@@ -154,8 +152,9 @@ pub struct IngressConfig {
     pub durability_mode: DurabilityMode,
     pub tls: Option<TlsConfig>,
     pub auth: Option<AuthConfig>,
-    /// Which admission-shed policy the logs handler enforces (see
-    /// [`crate::admission`] and ADR 0005). `None` is today's behaviour.
+    /// Which admission-shed policy the shared ingress core enforces for
+    /// both signals (see [`crate::admission`] and ADR 0005). `None` is
+    /// today's behaviour.
     pub admission_policy: AdmissionPolicy,
     /// The occupancy policy's server-chosen budget: reject a request
     /// whole when the estimated queue wait exceeds it.

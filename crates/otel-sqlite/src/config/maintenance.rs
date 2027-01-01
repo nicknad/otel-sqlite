@@ -30,7 +30,7 @@ impl MaintenanceSection {
         // `purge_interval` key is meaningless without a retention window.
         let existing = config.purge;
         let retention_present = self.retention.is_some();
-        let retention = resolve_retention(self.retention)?.filter(|windows| !windows.is_empty());
+        let retention = resolve_retention(self.retention)?;
         let retention = if retention_present {
             retention
         } else {

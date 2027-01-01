@@ -1,6 +1,6 @@
 //! gRPC server bootstrap for the OTLP ingress.
 //!
-//! `serve` wires the logs service to the bounded ingest queue
+//! `serve` wires both OTLP services to the bounded ingest queue
 //! and blocks until the OS shutdown signal arrives (or an external halt
 //! signal fires, see [`serve_with_shutdown`]), with a drain deadline so
 //! in-flight exports finish but a hung connection cannot delay shutdown
@@ -62,7 +62,6 @@ pub type IngressLogsService = InterceptedService<LogsServiceServer<LogsIngress>,
 pub type IngressTracesService =
     InterceptedService<TraceServiceServer<TracesIngress>, BearerInterceptor>;
 
-/// Both OTLP services built from one shared ingress core.
 pub struct IngressServices {
     pub logs: IngressLogsService,
     pub traces: IngressTracesService,
@@ -115,17 +114,6 @@ pub fn logs_service(
 ) -> IngressLogsService {
     let core = IngressCore::new(queue, Arc::new(config.clone()), commit);
     logs_service_with_core(core, interceptor)
-}
-
-/// Builds the OTLP traces service without transport, TLS or health wiring.
-pub fn traces_service(
-    config: &IngressConfig,
-    queue: IngestSender,
-    commit: Arc<CommitLedger>,
-    interceptor: BearerInterceptor,
-) -> IngressTracesService {
-    let core = IngressCore::new(queue, Arc::new(config.clone()), commit);
-    traces_service_with_core(core, interceptor)
 }
 
 async fn run(

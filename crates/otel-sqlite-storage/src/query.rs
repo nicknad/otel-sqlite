@@ -1,7 +1,7 @@
 //! Read-only query surface over the stored log records.
 //!
 //! The "logs" view is the stable read interface: it joins every log_event to
-//! its log_resource and exposes the stored columns without exposing the table
+//! its resource and exposes the stored columns without exposing the table
 //! layout. A [LogQuery] compiles to one parameterized SELECT - every value is
 //! bound, never interpolated - and [LogReader::open] opens the database with
 //! SQLITE_OPEN_READ_ONLY, so the single-writer invariant is untouched and a
@@ -288,7 +288,6 @@ impl SpanQuery {
         self
     }
 
-    /// Restrict to one 8-byte span id.
     #[must_use]
     pub fn span_id(mut self, span_id: [u8; 8]) -> Self {
         self.span_id = Some(span_id);
@@ -540,7 +539,6 @@ impl SpanReader {
         &self.path
     }
 
-    /// Runs one page of spans and returns its rows.
     pub fn run(&self, query: &SpanQuery) -> Result<Vec<SpanRow>, ReadError> {
         let compiled = compile_span(query)?;
         let mut statement = self.conn.prepare_cached(&compiled.sql)?;

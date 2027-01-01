@@ -329,13 +329,11 @@ fn retention_accepts_uniform_and_table_forms() {
         )
     };
 
-    // Uniform: one window covers both signals (also accepts bare seconds).
     assert_eq!(
         retention_of("[maintenance]\nretention = 60"),
         Some(uniform(60))
     );
 
-    // Table form with one explicit signal inherits that window for the other.
     assert_eq!(
         retention_of("[maintenance.retention]\nlogs = \"7d\""),
         Some(uniform(7 * 86_400))
@@ -345,7 +343,6 @@ fn retention_accepts_uniform_and_table_forms() {
         Some(uniform(3_600))
     );
 
-    // Both signals can be configured independently.
     assert_eq!(
         retention_of("[maintenance.retention]\nlogs = \"7d\"\nspans = \"1h\""),
         Some(PruneWindows::new(
@@ -354,7 +351,6 @@ fn retention_accepts_uniform_and_table_forms() {
         ))
     );
 
-    // Explicit opt-out disables purging, either uniformly or per signal.
     assert_eq!(retention_of("[maintenance]\nretention = \"off\""), None);
     assert_eq!(
         retention_of("[maintenance.retention]\nlogs = \"1d\"\nspans = \"off\""),

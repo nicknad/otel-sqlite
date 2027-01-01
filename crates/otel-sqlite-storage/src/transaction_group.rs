@@ -23,7 +23,6 @@ use crate::command::InsertScratch;
 use crate::error::{FailureClass, StorageError};
 use crate::stats::WriterStats;
 
-/// One insert batch of either signal that may join a group transaction.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum InsertBatch {
     Logs(LogWriteBatch),

@@ -48,8 +48,6 @@ impl InstrumentationScope {
         &self.schema_url
     }
 
-    /// Canonical JSON object of the scope attributes, rendered once at
-    /// construction.
     pub fn attributes_json(&self) -> &str {
         &self.attributes_json
     }

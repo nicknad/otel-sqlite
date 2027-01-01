@@ -42,8 +42,6 @@ impl LogChunk {
     }
 }
 
-/// One mapped group of spans plus its origin, as handed from ingress to the
-/// storage insert batcher.
 #[derive(Debug)]
 pub struct SpanChunk {
     pub origin: BatchOrigin,
@@ -159,7 +157,6 @@ impl<T> SignalWriteBatch<T> {
         }
     }
 
-    /// Ordered ticket partition of [`SignalWriteBatch::records`].
     pub fn segments(&self) -> &[RecordSegment] {
         &self.segments
     }
@@ -273,7 +270,6 @@ impl PruneWindows {
         Self { logs, spans }
     }
 
-    /// True when neither signal has an enabled retention window.
     #[must_use]
     pub const fn is_empty(self) -> bool {
         self.logs.is_none() && self.spans.is_none()

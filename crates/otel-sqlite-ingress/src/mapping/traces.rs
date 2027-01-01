@@ -21,7 +21,7 @@ use super::{
 };
 use crate::config::IngressConfig;
 
-/// Converts one OTLP `ResourceSpans` group into one mapped span chunk.
+#[cfg(test)]
 pub fn try_convert_batch(value: ResourceSpans) -> Result<SpanChunk, IngressError> {
     let ResourceSpans {
         resource,
@@ -59,7 +59,9 @@ pub fn try_convert_batch(value: ResourceSpans) -> Result<SpanChunk, IngressError
 
 /// Maps an OTLP trace export request into one chunk per non-empty
 /// `ScopeSpans` group, preserving request order.
-pub fn map_chunks(resource_spans: Vec<ResourceSpans>) -> Result<Vec<SpanChunk>, IngressError> {
+pub(crate) fn map_chunks(
+    resource_spans: Vec<ResourceSpans>,
+) -> Result<Vec<SpanChunk>, IngressError> {
     let mut chunks = Vec::new();
     for item in resource_spans {
         let ResourceSpans {
@@ -272,9 +274,9 @@ fn status_code(value: i32) -> StatusCode {
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct SpanRequestShape {
-    pub spans: usize,
-    pub chunks: usize,
+pub(crate) struct SpanRequestShape {
+    pub(crate) spans: usize,
+    pub(crate) chunks: usize,
 }
 
 fn attribute_bytes(attributes: &[KeyValue]) -> usize {
@@ -286,8 +288,7 @@ fn attribute_bytes(attributes: &[KeyValue]) -> usize {
     })
 }
 
-/// Pre-mapping validation for one trace export request.
-pub fn validate_request(
+pub(crate) fn validate_request(
     resource_spans: &[ResourceSpans],
     limits: &IngressConfig,
 ) -> Result<SpanRequestShape, IngressError> {

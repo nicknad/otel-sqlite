@@ -18,7 +18,6 @@ use crate::enqueue::EnqueueOutcome;
 use crate::mapping::Signal;
 use crate::mapping::budget::{MappingBudget, MappingError};
 
-/// Process-wide ingress resources shared by the logs and traces services.
 #[derive(Debug, Clone)]
 pub(crate) struct IngressCore {
     pub(crate) queue: IngestSender,
@@ -63,7 +62,6 @@ impl IngressCore {
             .map_err(|_| Status::internal(format!("{} stream limiter is closed", signal.noun())))
     }
 
-    /// Runs one proto-to-model mapping job under the shared mapping budget.
     pub(crate) async fn run_mapping<T, F>(&self, signal: Signal, job: F) -> Result<T, Status>
     where
         F: FnOnce() -> T + Send + 'static,
@@ -136,8 +134,6 @@ impl IngressCore {
         self.stream_limit.available_permits()
     }
 
-    /// Turns an enqueue outcome into a signal-neutral acknowledgement result
-    /// for the configured durability mode.
     pub(crate) async fn finish_ack(
         &self,
         outcome: EnqueueOutcome,
@@ -211,7 +207,6 @@ impl IngressCore {
     }
 }
 
-/// Signal-neutral outcome of a successful export acknowledgement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AckOutcome {
     Complete,
@@ -257,13 +252,11 @@ fn warn_backpressure(outcome: &EnqueueOutcome) {
     );
 }
 
-/// Whether diagnostic per-request metadata capture lines are enabled.
-pub(crate) fn metadata_capture_enabled() -> bool {
+fn metadata_capture_enabled() -> bool {
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var("OTEL_SQLITE_DUMP_METADATA").is_ok())
 }
 
-/// Captures the request metadata diagnostics line when enabled.
 #[allow(clippy::print_stderr)]
 pub(crate) fn capture_metadata(metadata: &tonic::metadata::MetadataMap) {
     if !metadata_capture_enabled() {

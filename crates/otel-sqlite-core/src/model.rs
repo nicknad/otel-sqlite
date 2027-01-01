@@ -110,7 +110,6 @@ mod tests {
         assert_eq!(SpanKind::from_u8(1), Some(SpanKind::Internal));
         assert_eq!(SpanKind::from_u8(5), Some(SpanKind::Consumer));
         assert_eq!(SpanKind::from_u8(6), None);
-        assert_eq!(SpanKind::Server.as_str(), "SPAN_KIND_SERVER");
     }
 
     #[test]
@@ -119,7 +118,6 @@ mod tests {
         assert_eq!(StatusCode::from_u8(1), Some(StatusCode::Ok));
         assert_eq!(StatusCode::from_u8(2), Some(StatusCode::Error));
         assert_eq!(StatusCode::from_u8(3), None);
-        assert_eq!(StatusCode::Error.as_str(), "STATUS_CODE_ERROR");
     }
 
     #[test]

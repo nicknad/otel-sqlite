@@ -30,17 +30,6 @@ impl SpanKind {
             _ => None,
         }
     }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unspecified => "SPAN_KIND_UNSPECIFIED",
-            Self::Internal => "SPAN_KIND_INTERNAL",
-            Self::Server => "SPAN_KIND_SERVER",
-            Self::Client => "SPAN_KIND_CLIENT",
-            Self::Producer => "SPAN_KIND_PRODUCER",
-            Self::Consumer => "SPAN_KIND_CONSUMER",
-        }
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -59,14 +48,6 @@ impl StatusCode {
             1 => Some(Self::Ok),
             2 => Some(Self::Error),
             _ => None,
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Unset => "STATUS_CODE_UNSET",
-            Self::Ok => "STATUS_CODE_OK",
-            Self::Error => "STATUS_CODE_ERROR",
         }
     }
 }

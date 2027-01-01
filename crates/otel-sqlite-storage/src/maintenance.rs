@@ -585,9 +585,6 @@ mod tests {
         assert_eq!(remaining_resources, 0);
     }
 
-    /// Quota eviction must pick the oldest rows across *both* signal tables by
-    /// their time columns, leave the newest telemetry behind, and stop once the
-    /// file fits.
     #[test]
     fn quota_eviction_interleaves_logs_and_spans_by_time() {
         let dir = tempfile::tempdir().expect("tmpdir");
