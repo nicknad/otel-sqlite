@@ -78,6 +78,22 @@ durations with a unit or bare seconds, floats like `0.8`).
 | `OTEL_SQLITE_WATCHDOG_MAINTENANCE_STALL_AFTER` | `watchdog.maintenance_stall_after` | duration |
 | `OTEL_SQLITE_WATCHDOG_QUEUE_PRESSURE_RATIO` | `watchdog.queue_pressure_ratio` | `0.8` |
 | `OTEL_SQLITE_WATCHDOG_HALT_ON_UNHEALTHY` | `watchdog.halt_on_unhealthy` | `true|false` |
+| `OTEL_SQLITE_MCP_ENABLED` | `mcp.enabled` | `true|false` |
+| `OTEL_SQLITE_MCP_LISTEN_ADDRESS` | `mcp.listen_address` | `"127.0.0.1:8080"` |
+| `OTEL_SQLITE_MCP_ALLOW_INSECURE_REMOTE` | `mcp.allow_insecure_remote` | `true|false` |
+| `OTEL_SQLITE_MCP_DEFAULT_LIMIT` | `mcp.default_limit` | integer |
+| `OTEL_SQLITE_MCP_MAX_LIMIT` | `mcp.max_limit` | integer |
+| `OTEL_SQLITE_MCP_STATEMENT_TIMEOUT` | `mcp.statement_timeout` | `"2s"` |
+| `OTEL_SQLITE_MCP_MAX_CONNECTIONS` | `mcp.max_connections` | integer |
+| `OTEL_SQLITE_MCP_REQUEST_TIMEOUT` | `mcp.request_timeout` | `"5s"` |
+| `OTEL_SQLITE_MCP_MAX_RESPONSE_BYTES` | `mcp.max_response_bytes` | integer |
+| `OTEL_SQLITE_MCP_MAX_TEXT_QUERY_BYTES` | `mcp.max_text_query_bytes` | integer |
+| `OTEL_SQLITE_MCP_MAX_SQL_BYTES` | `mcp.max_sql_bytes` | integer |
+| `OTEL_SQLITE_MCP_AUTH_MODE` | `mcp.auth.mode` | `none|token` |
+| `OTEL_SQLITE_MCP_AUTH_TOKEN_FILE` | `mcp.auth.token_file` | path |
+| `OTEL_SQLITE_MCP_TLS_CERT` | `mcp.tls.cert` | path |
+| `OTEL_SQLITE_MCP_TLS_KEY` | `mcp.tls.key` | path |
+| `OTEL_SQLITE_MCP_TLS_CLIENT_CA` | `mcp.tls.client_ca` | path (enables mTLS) |
 
 Unknown `OTEL_SQLITE_*` names warn at startup and are ignored; the prefix is
 shared with reserved, non-config variables (`OTEL_SQLITE_CFG_PATH`,
@@ -102,6 +118,28 @@ docker run -d --name otel-sqlite -p 4317:4317 \
 
 Generate the certificates once via `otel-sqlite gen-certs` (the image ships
 it); see the README security section for the PKI contract.
+
+## MCP in Docker
+
+The image's default config keeps the optional HTTP MCP server disabled and
+does not publish its port. Enable it explicitly and publish the MCP port only
+when needed; a remote bind requires `[mcp.tls]` (or the explicit
+`allow_insecure_remote` opt-in) and should also use `[mcp.auth]`:
+
+```sh
+docker run -d --name otel-sqlite -p 4317:4317 \
+  -e OTEL_SQLITE_MCP_ENABLED=true \
+  -e OTEL_SQLITE_MCP_LISTEN_ADDRESS=127.0.0.1:8080 \
+  -v otel-sqlite-data:/data \
+  ghcr.io/nicknad/otel-sqlite:latest
+```
+
+Binding loopback inside the container makes `-p 8080:8080` ineffective unless
+the container listens on a non-loopback address or a reverse proxy shares its
+network namespace. For remote clients, either configure `[mcp.tls]` plus a
+non-loopback `listen_address` and `-p 8080:8080`, or run a TLS-terminating
+reverse proxy that forwards to the loopback MCP listener. Full configuration,
+tools, auth/TLS and reverse-proxy guidance: [mcp.md](mcp.md).
 
 ## Compose
 

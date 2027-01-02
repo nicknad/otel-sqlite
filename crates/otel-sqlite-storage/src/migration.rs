@@ -94,7 +94,7 @@ struct Migration {
 /// Produced by [`inspect_schema`] so a preflight (or any operator tool) can
 /// answer "will this binary open this database, and what would it change?"
 /// without creating tables or applying migrations.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SchemaStatus {
     /// Newest schema version this binary knows about.
     pub latest_known: &'static str,

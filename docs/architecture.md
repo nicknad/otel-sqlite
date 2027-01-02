@@ -76,6 +76,14 @@ Preserved by all future work:
 - TLS/mTLS, bearer-token auth, gRPC health (overall, logs and traces
   services), Prometheus metrics, startup storage readiness, Docker volume
   placement, and in-binary healthcheck exist.
+- The optional HTTP MCP server is read-only across logs and traces: it uses a
+  dedicated bounded `ReadOnlyStore` connection pool (`SQLITE_OPEN_READ_ONLY` +
+  `PRAGMA query_only = ON`), never touches the writer or command queues, and is
+  assembled/lifecycle-owned by `Pipeline` in `crates/otel-sqlite/src/pipeline.rs`.
+  Its `query_sql` tool allows one bounded read-only SELECT under a SQLite
+  authorizer (no writes, DDL, PRAGMA, ATTACH/DETACH or transactions). It is
+  disabled by default, loopback-only by default, and remote exposure fails
+  closed without MCP TLS or explicit opt-in.
 - Partial acceptance is reported with OTLP `partial_success` (rejected
   record count), so a retried request never resends committed records.
   A retryable `UNAVAILABLE` is reserved for requests with no durable

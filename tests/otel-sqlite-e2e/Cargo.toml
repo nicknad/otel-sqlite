@@ -45,6 +45,7 @@ metrics = { workspace = true }
 otel-sqlite = { workspace = true }
 otel-sqlite-core = { workspace = true }
 otel-sqlite-ingress = { workspace = true }
+otel-sqlite-mcp = { workspace = true }
 otel-sqlite-runtime = { workspace = true }
 otel-sqlite-storage = { workspace = true }
 otel-sqlite-test-support = { workspace = true }
@@ -70,6 +71,7 @@ alloc-instrument = ["otel-sqlite-ingress/alloc-instrument"]
 [dev-dependencies]
 tempfile = "3"
 criterion = { workspace = true }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
 [[bench]]
 name = "pipeline"

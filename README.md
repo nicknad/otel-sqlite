@@ -66,6 +66,37 @@ duration and name. `query` supports the same output formats plus log filters
 (including `--trace-id` and `--span-id` to pinpoint one span's logs) and body
 full-text `--match`; full-text search is not supported for spans.
 
+### Read-only HTTP MCP server (logs and traces)
+
+An optional Streamable HTTP MCP server lets MCP clients inspect logs and
+traces over HTTP. It is disabled by default, binds loopback only by default,
+and uses a dedicated read-only SQLite connection pool; the single writer,
+OTLP logs and traces paths, and existing CLI commands are unchanged. It
+exposes read-only tools for logs (`list_services`, `query_logs`, `get_log`),
+traces (`list_trace_services`, `query_spans`, `get_span`, `get_trace`),
+sink status (`get_sink_status`) and a bounded `query_sql` tool that executes
+only one read-only SQL SELECT under a SQLite authorizer (writes, DDL, PRAGMA,
+ATTACH/DETACH, transactions and extension loading are denied). No metric
+tools are exposed.
+
+```toml
+[mcp]
+enabled = true
+listen_address = "127.0.0.1:8080"
+default_limit = 100
+max_limit = 1000
+statement_timeout = "2s"
+```
+
+Remote binds fail closed unless `[mcp.tls]` is configured or
+`allow_insecure_remote = true` is explicitly set. Optional bearer auth uses
+`[mcp.auth]` (`mode = "token"`, `token_file = "..."`); `/healthz` remains
+unauthenticated. Tools, schemas, environment variables, Docker port
+publishing, reverse-proxy and TLS guidance, search-mode semantics, pagination
+and troubleshooting are documented in
+[docs/operations/mcp.md](docs/operations/mcp.md). `otel-sqlite check` validates
+MCP config, TLS and token material without starting listeners.
+
 ## Project scope
 
 **Logs and traces** are supported end-to-end (ingest, storage, retention,

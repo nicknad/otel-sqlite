@@ -12,6 +12,7 @@ mod migration;
 mod origin_buffers;
 pub(crate) mod permissions;
 pub mod query;
+pub mod read;
 mod search;
 mod sqlite;
 mod stats;
@@ -46,6 +47,12 @@ pub use permissions::{restrict_permissions, warn_if_world_readable};
 pub use query::{
     AttributeFilter, DEFAULT_LIMIT, LogQuery, LogReader, LogRow, MAX_LIMIT, ReadError, SortOrder,
     SpanQuery, SpanReader, SpanRow,
+};
+pub use read::{
+    LogCursor, LogQueryPage, LogReadQuery, LogRecordView, ReadCancellation,
+    ReadError as ReadOnlyError, ReadOnlyConfig, ReadOnlyStore, ResourceView, ScopeEntry, ScopeView,
+    ServiceEntry, ServiceList, SinkStatus, SpanCursor, SpanQueryPage, SpanReadOrder, SpanReadQuery,
+    SpanRecordView, SqlCell, SqlQueryResult, TraceServiceEntry, TraceServiceList,
 };
 pub use search::{FtsMode, SearchIndexStatus, SearchStatus, inspect_search_index};
 pub use stats::{BatcherStats, StorageHealth, StorageStatsSnapshot};

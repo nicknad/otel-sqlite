@@ -9,6 +9,7 @@ use super::auth::AuthSection;
 use super::durability::DurabilitySection;
 use super::duration::{RawDuration, apply_required_duration, apply_zeroable_duration};
 use super::maintenance::MaintenanceSection;
+use super::mcp::McpSection;
 use super::search::SearchSection;
 use super::tls::TlsSection;
 use super::watchdog::WatchdogSection;
@@ -58,6 +59,7 @@ pub(crate) struct FileConfig {
     watchdog: Option<WatchdogSection>,
     // Cross-crate section: ack policy (ingress) and SQLite sync (storage).
     durability: Option<DurabilitySection>,
+    mcp: Option<McpSection>,
 }
 
 impl FileConfig {
@@ -175,6 +177,9 @@ impl FileConfig {
             section.apply_to(&mut config.watchdog)?;
         }
         if let Some(section) = self.durability {
+            section.apply_to(config)?;
+        }
+        if let Some(section) = self.mcp {
             section.apply_to(config)?;
         }
         Ok(())

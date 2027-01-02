@@ -30,6 +30,7 @@ use std::time::Duration;
 use otel_sqlite::{Pipeline, PipelineSpecs};
 use otel_sqlite_core::storage::InsertBatcherConfig;
 use otel_sqlite_ingress::IngressConfig;
+use otel_sqlite_mcp::McpConfig;
 use otel_sqlite_runtime::{MaintenanceConfig, WatchdogConfig};
 use otel_sqlite_storage::StorageConfig;
 use tokio::sync::watch;
@@ -182,10 +183,12 @@ pub mod benchmark_profile {
 pub struct RuntimePolicy {
     pub maintenance: MaintenanceConfig,
     pub watchdog: WatchdogConfig,
+    pub mcp: McpConfig,
 }
 
 pub struct EmbeddedServer {
     endpoint: String,
+    mcp_endpoint: Option<String>,
     db_path: PathBuf,
     pipeline: Option<Pipeline>,
     shutdown_tx: watch::Sender<bool>,
@@ -214,14 +217,22 @@ impl EmbeddedServer {
             data_dir.join(otel_sqlite_storage::DEFAULT_DB_FILENAME),
         );
 
-        let pipeline = Pipeline::boot(PipelineSpecs {
+        let mcp_endpoint = policy
+            .mcp
+            .enabled
+            .then(|| format!("http://{}/mcp", policy.mcp.listen_address));
+        let mut pipeline = Pipeline::boot(PipelineSpecs {
             ingest_queue_capacity: benchmark_profile::INGEST_QUEUE_CAPACITY,
             ingress: ingress_config.clone(),
             storage: storage_config,
             maintenance: policy.maintenance,
             watchdog: policy.watchdog,
+            mcp: policy.mcp,
         })
         .map_err(|error| anyhow::anyhow!("failed to boot the pipeline assembly: {error}"))?;
+        pipeline
+            .start_mcp()
+            .map_err(|error| anyhow::anyhow!("failed to start the MCP server: {error}"))?;
 
         let addr: SocketAddr = ingress_config.socket_addr()?;
 
@@ -254,6 +265,7 @@ impl EmbeddedServer {
 
         Ok(Self {
             endpoint,
+            mcp_endpoint,
             db_path: data_dir.join(otel_sqlite_storage::DEFAULT_DB_FILENAME),
             pipeline: Some(pipeline),
             shutdown_tx,
@@ -263,6 +275,10 @@ impl EmbeddedServer {
 
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    pub fn mcp_endpoint(&self) -> Option<&str> {
+        self.mcp_endpoint.as_deref()
     }
 
     pub fn db_path(&self) -> &Path {
@@ -322,7 +338,11 @@ impl EmbeddedServer {
             return Err(anyhow::anyhow!("gRPC serve failed: {error}"));
         }
 
-        if let Some(pipeline) = self.pipeline.take() {
+        if let Some(mut pipeline) = self.pipeline.take() {
+            pipeline
+                .stop_mcp(SHUTDOWN_PHASE_TIMEOUT)
+                .await
+                .map_err(|error| anyhow::anyhow!("MCP server did not stop cleanly: {error}"))?;
             let drain = tokio::task::spawn_blocking(move || pipeline.drain());
             let report = tokio::time::timeout(SHUTDOWN_PHASE_TIMEOUT, drain)
                 .await

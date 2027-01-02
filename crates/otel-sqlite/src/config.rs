@@ -5,6 +5,7 @@ pub(crate) mod duration;
 mod env;
 mod file;
 mod maintenance;
+mod mcp;
 mod search;
 mod tls;
 mod validate;
@@ -21,6 +22,7 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use otel_sqlite_ingress::{IngressConfig, expand_bind_address};
+use otel_sqlite_mcp::McpConfig;
 use otel_sqlite_runtime::{MaintenanceConfig, WatchdogConfig};
 use otel_sqlite_storage::StorageConfig;
 
@@ -87,6 +89,8 @@ pub struct Config {
     /// Watchdog observation policy: evidence sampling, health thresholds and
     /// whether an unhealthy verdict halts ingestion for a clean restart.
     pub watchdog: WatchdogConfig,
+    /// Optional read-only HTTP MCP server (disabled by default).
+    pub mcp: McpConfig,
 }
 
 impl Default for Config {
@@ -100,6 +104,7 @@ impl Default for Config {
             storage: StorageConfig::default(),
             maintenance: MaintenanceConfig::default(),
             watchdog: WatchdogConfig::default(),
+            mcp: McpConfig::default(),
         }
     }
 }
@@ -222,6 +227,7 @@ impl Config {
             "auth_configured": self.ingress.auth.is_some(),
             "maintenance": dump::maintenance_dump(&self.maintenance),
             "watchdog": dump::watchdog_dump(&self.watchdog),
+            "mcp": self.mcp.effective_dump(),
         })
     }
 

@@ -89,6 +89,9 @@ use otel_sqlite_ingress::{
     AuthError, BearerInterceptor, IngestSender, IngressConfig, IngressError, IngressLogsService,
     IngressServices, SendTimeoutFailure, ServingCheck, logs_service, serve_with_shutdown, services,
 };
+use otel_sqlite_mcp::{
+    McpConfig, McpError, McpHandle, McpRuntime, ServingProbe, build_runtime as build_mcp_runtime,
+};
 use otel_sqlite_runtime::{
     HealthSampleSource, MaintenanceConfig, MaintenanceHandle, MaintenanceWorker,
     MaintenanceWorkerError, Watchdog, WatchdogConfig, WatchdogError, WatchdogHandle,
@@ -117,6 +120,8 @@ pub struct PipelineSpecs {
     pub maintenance: MaintenanceConfig,
     /// Watchdog observation policy and halt behaviour.
     pub watchdog: WatchdogConfig,
+    /// Optional read-only HTTP MCP server configuration.
+    pub mcp: McpConfig,
 }
 
 /// Why the pipeline could not be booted.
@@ -135,6 +140,12 @@ pub enum PipelineError {
     /// The watchdog thread could not be spawned.
     #[error("failed to start the watchdog: {0}")]
     WatchdogSpawn(#[source] WatchdogError),
+    /// The optional MCP server could not be prepared or started.
+    #[error("failed to start MCP server: {0}")]
+    Mcp(#[source] McpError),
+    /// The gRPC ingress listener failed while serving.
+    #[error("ingress server terminated unexpectedly: {0}")]
+    Ingress(#[from] IngressError),
 }
 
 /// Why a flush barrier could not be placed.
@@ -199,6 +210,8 @@ pub struct DrainReport {
     /// The storage threads failed or did not finish within the shutdown
     /// budget.
     pub storage_error: Option<StorageError>,
+    /// The MCP server failed to stop cleanly, or was not stopped before drain.
+    pub mcp_error: Option<McpError>,
     /// Final pipeline counters, captured after the join.
     pub stats: StorageStatsSnapshot,
 }
@@ -243,6 +256,9 @@ pub struct Pipeline {
     ingress: IngressConfig,
     halt: watch::Receiver<bool>,
     drain_budget: Duration,
+    mcp_runtime: Option<McpRuntime>,
+    mcp_handle: Option<McpHandle>,
+    mcp_error: Option<McpError>,
 }
 
 impl Pipeline {
@@ -260,14 +276,34 @@ impl Pipeline {
             storage: storage_config,
             maintenance,
             watchdog: watchdog_config,
+            mcp: mcp_config,
         } = specs;
 
+        let db_path = storage_config.sqlite_path.clone();
         let (ingest, receiver) = otel_sqlite_ingress::channel(ingest_queue_capacity);
         // Kept out of `storage_config`: it is moved into `Storage::open`,
         // but the budget is needed again when draining the pipeline below.
         let drain_budget = storage_config.shutdown_timeout;
         let mut storage =
             Storage::open(receiver, storage_config).map_err(PipelineError::Storage)?;
+        let health = storage.health();
+
+        // Optional read-only HTTP MCP server. It owns only read-only
+        // connections and never touches the writer's command queue.
+        let serving_probe: ServingProbe = {
+            let health = health.clone();
+            std::sync::Arc::new(move || {
+                let sample = health.sample();
+                sample.writer_running && sample.batcher_running
+            })
+        };
+        let mcp_runtime = match build_mcp_runtime(mcp_config, &db_path, Some(serving_probe)) {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                abort_boot(&mut storage, ingest, drain_budget);
+                return Err(PipelineError::Mcp(error));
+            }
+        };
 
         // Durable acks: ingress holds export responses until the writer
         // publishes the matching commit tickets on this shared ledger.
@@ -286,7 +322,6 @@ impl Pipeline {
         // The watchdog observes pipeline evidence and may halt ingestion on
         // an unhealthy verdict; graceful drain and joins stay here.
         let (halt_tx, halt) = watch::channel(false);
-        let health = storage.health();
         let watchdog = match Watchdog::new(
             StoragePipelineHealth(health.clone()),
             watchdog_config,
@@ -317,7 +352,36 @@ impl Pipeline {
             ingress,
             halt,
             drain_budget,
+            mcp_runtime,
+            mcp_handle: None,
+            mcp_error: None,
         })
+    }
+
+    /// Starts the optional MCP server if it is configured and not already
+    /// running. Used by the production serve path and by embedded harnesses
+    /// that own their own OTLP transport.
+    pub fn start_mcp(&mut self) -> Result<(), PipelineError> {
+        if self.mcp_handle.is_some() {
+            return Ok(());
+        }
+        if let Some(runtime) = self.mcp_runtime.take() {
+            let handle = runtime.start().map_err(PipelineError::Mcp)?;
+            self.mcp_handle = Some(handle);
+        }
+        Ok(())
+    }
+
+    /// Stops the MCP server within `budget` and joins its task. Idempotent.
+    pub async fn stop_mcp(&mut self, budget: Duration) -> Result<(), McpError> {
+        if let Some(handle) = self.mcp_handle.take() {
+            let result = handle.stop(budget).await;
+            if let Err(error) = &result {
+                self.mcp_error = Some(McpError::Serve(error.to_string()));
+            }
+            return result;
+        }
+        Ok(())
     }
 
     /// Production transport: binds the configured listener (TLS when
@@ -327,8 +391,9 @@ impl Pipeline {
     ///
     /// The queue handed to the server is a producer clone; the handle keeps
     /// its own for [`Pipeline::flush`] and [`Pipeline::drain`].
-    pub async fn serve(&self) -> Result<(), IngressError> {
-        serve_with_shutdown(
+    pub async fn serve(&mut self) -> Result<(), PipelineError> {
+        self.start_mcp()?;
+        let result = serve_with_shutdown(
             self.ingress.clone(),
             self.ingest.clone(),
             self.halt.clone(),
@@ -336,6 +401,12 @@ impl Pipeline {
             Arc::new(StoragePipelineHealth(self.health.clone())),
         )
         .await
+        .map_err(PipelineError::Ingress);
+        let stop_budget = self.ingress.shutdown_timeout.min(self.drain_budget);
+        if let Err(error) = self.stop_mcp(stop_budget).await {
+            tracing::error!(%error, "MCP server failed to stop cleanly");
+        }
+        result
     }
 
     /// Builds a fresh production logs service (gzip acceptance, decode-size
@@ -471,6 +542,20 @@ impl Pipeline {
     /// timeout is reported after teardown so the OS reaps the stuck threads
     /// and the supervisor restarts a clean process.
     pub fn drain(mut self) -> DrainReport {
+        // MCP must already have been stopped by the async caller. If it is
+        // still present, cancel it here as a best-effort fallback and report
+        // the lifecycle violation without blocking the bounded drain.
+        let mcp_error = if let Some(handle) = self.mcp_handle.take() {
+            handle.cancel();
+            self.mcp_error.take().or_else(|| {
+                Some(McpError::Serve(
+                    "MCP server was still running at drain".to_owned(),
+                ))
+            })
+        } else {
+            self.mcp_error.take()
+        };
+
         // Barrier first: the last ordering point while both halves of the
         // pipeline still exist. After the transport stopped it is a cheap
         // no-op command; if the pipeline died mid-flight it is refused with
@@ -495,6 +580,7 @@ impl Pipeline {
             watchdog_error,
             maintenance_error,
             storage_error,
+            mcp_error,
             stats,
         }
     }

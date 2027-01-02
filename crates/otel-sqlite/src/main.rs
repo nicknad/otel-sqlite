@@ -215,12 +215,13 @@ async fn main() -> Result<()> {
     // so the returned handle is storage-ready the moment boot returns. The
     // handle owns storage, the maintenance worker, the watchdog and the
     // ingest producer from here on.
-    let pipeline = Pipeline::boot(PipelineSpecs {
+    let mut pipeline = Pipeline::boot(PipelineSpecs {
         ingest_queue_capacity: config.ingest_queue_capacity,
         ingress: ingress_config.clone(),
         storage: config.storage_config(),
         maintenance: config.maintenance.clone(),
         watchdog: config.watchdog.clone(),
+        mcp: config.mcp.clone(),
     })
     .context("failed to boot the pipeline")?;
 
@@ -229,6 +230,11 @@ async fn main() -> Result<()> {
         ingress_config.listen_address,
         config.storage.sqlite_path.display()
     );
+    if config.mcp.enabled {
+        println!("MCP listening on {}", config.mcp.listen_address);
+    } else {
+        println!("MCP disabled");
+    }
 
     // Admission diagnostics (ADR 0005 campaign): when OTEL_SQLITE_DIAG_DUMP
     // names a file, a sampler thread appends one JSON line per 250 ms of
@@ -307,7 +313,7 @@ async fn main() -> Result<()> {
         report.stats.batches_received
     );
 
-    serve_result.context("ingress server terminated unexpectedly")?;
+    serve_result.context("server terminated unexpectedly")?;
     if let Some(error) = report.watchdog_error {
         return Err(anyhow::Error::new(error).context("watchdog terminated with failure"));
     }
@@ -318,6 +324,9 @@ async fn main() -> Result<()> {
         return Err(
             anyhow::Error::new(error).context("sqlite storage writer terminated with failure")
         );
+    }
+    if let Some(error) = report.mcp_error {
+        return Err(anyhow::Error::new(error).context("MCP server terminated with failure"));
     }
     Ok(())
 }

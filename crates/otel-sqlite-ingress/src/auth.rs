@@ -115,6 +115,26 @@ impl TokenFileVault {
         Ok(vault)
     }
 
+    /// Opens the vault and starts the background hot-reload thread. Used by
+    /// non-gRPC transports (the HTTP MCP server) as well as the gRPC
+    /// interceptor, so both share one token-file format and verification path.
+    pub fn open_with_reloader(path: impl Into<PathBuf>) -> Result<Arc<Self>, AuthError> {
+        let vault = Arc::new(Self::open(path)?);
+        vault.spawn_background_reloader();
+        Ok(vault)
+    }
+
+    /// Verifies an HTTP `Authorization` header value (`Bearer <token>`)
+    /// against the loaded token digests, without leaking tonic types into the
+    /// caller. Returns `false` for missing/malformed/non-bearer headers.
+    pub fn verify_authorization_header(&self, header: &str) -> bool {
+        let Some((scheme, token)) = header.split_once(' ') else {
+            return false;
+        };
+        let token = token.trim();
+        scheme.eq_ignore_ascii_case("bearer") && !token.is_empty() && self.verify(token)
+    }
+
     /// Shared read access to the token cache, recovering from a poisoned lock
     /// instead of panicking: a prior holder's panic must degrade to at worst
     /// a stale read, never to every later export failing.
